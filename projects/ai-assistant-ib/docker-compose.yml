@@ -1,0 +1,21 @@
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: ai-assistant-webui
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      # На Docker Desktop для Mac host.docker.internal работает и так,
+      # но эта запись нужна, если тот же compose когда-нибудь запустят на Linux
+      # (например, на пилоте внутри периметра метро).
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - open-webui-data:/app/backend/data
+    ports:
+      # 3001, а не 3000 — чтобы не путать с портом Grafana в основном стенде
+      # (хотя он сейчас и не пробрасывается напрямую на Mac).
+      - '3001:8080'
+    restart: unless-stopped
+
+volumes:
+  open-webui-data:

@@ -1,0 +1,10 @@
+# Локальная векторная база Qdrant и исходные PDF — не коммитим:
+# PDF — открытые нормативные документы (проще скачать заново, чем хранить
+# в git), qdrant_data пересоздаётся командой `python3 stage2/ingest.py`
+stage2/qdrant_data/
+stage2/docs/*.pdf
+stage2/.venv/
+
+__pycache__/
+*.pyc
+.DS_Store
