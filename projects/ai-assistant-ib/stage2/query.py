@@ -30,7 +30,7 @@ COLLECTION = "ib_docs"
 OLLAMA_URL = "http://localhost:11434"
 EMBED_MODEL = "bge-m3"
 CHAT_MODEL = "qwen3:8b"
-TOP_K = 6
+TOP_K = 8  # было 6 — диагностика показала, что релевантный чанк иногда на 1-2 позиции ниже отсечки
 
 SYSTEM_PROMPT = """Ты — ассистент по вопросам информационной безопасности.
 Тебе показывают пронумерованные фрагменты документов вида:
@@ -61,7 +61,8 @@ CITATION_TAG_RE = re.compile(r"\[(\d+)\]")
 # Сканируем финальный ответ на случай, если модель всё-таки написала
 # номер статьи/пункта сама, в обход системы меток.
 FREEFORM_REF_RE = re.compile(
-    r"(?:статья|статье|статьи|статью|пункт[а-я]*|част[а-я]+)\s*№?\s*\d+(?:\.\d+)*",
+    r"(?:статья|статье|статьи|статью|пункт[а-я]*|част[а-я]+|ст\.|п\.|пп\.)"
+    r"\s*№?\s*\d+(?:\.\d+)*(?:\s*(?:,|и)\s*\d+(?:\.\d+)*)*",
     re.IGNORECASE,
 )
 
@@ -81,8 +82,10 @@ def embed(text: str) -> list:
 
 def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K):
     qvec = embed(question)
-    results = client.search(collection_name=COLLECTION, query_vector=qvec, limit=top_k)
-    return results
+    # В qdrant-client 1.10+ client.search() устарел, а в 1.20 убран совсем —
+    # актуальный метод query_points() возвращает объект с полем .points.
+    response = client.query_points(collection_name=COLLECTION, query=qvec, limit=top_k)
+    return response.points
 
 
 def build_context(results) -> str:
@@ -104,6 +107,12 @@ def call_chat(context: str, question: str) -> str:
                 {"role": "user", "content": user_msg},
             ],
             "stream": False,
+            # Без явного num_ctx Ollama, похоже, использует дефолтный
+            # контекст (~2048 токенов) — системный промпт + несколько
+            # фрагментов легко его превышают, и модель может молча не
+            # увидеть часть (или вообще ничего) из показанных источников.
+            # Это ровно та же причина, что ломала /api/embeddings в ingest.py.
+            "options": {"num_ctx": 32768},
         },
         timeout=600,
     )
@@ -157,6 +166,8 @@ def main() -> int:
 
     context = build_context(results)
     print("=" * 70)
+    print(f"Размер контекста: {len(context)} симв. (+ системный промпт "
+          f"~{len(SYSTEM_PROMPT)} симв., num_ctx=32768)")
     print("НАЙДЕННЫЕ ИСТОЧНИКИ:")
     for i, r in enumerate(results, start=1):
         print(f"  [{i}] {r.payload['citation']}  (score={r.score:.3f})")

@@ -53,7 +53,17 @@ GLAVA_RE = re.compile(
 # Пункты вида "4.1" или "4.1.2" в начале строки — типичная нумерация в
 # приказах ФСТЭК и ГОСТах.
 NUMBERED_CLAUSE_RE = re.compile(
-    r"(?m)^\s*(\d{1,2}(?:\.\d{1,2}){1,3})\.?\s+(?=[А-ЯA-Z(])"
+    r"(?m)^\s*(\d{1,2}(?:\.\d{1,2}){0,3})\.?\s+(?=[А-ЯA-Z(])"
+)
+# Заголовок приложения ("Приложение" / "Приложение к ...") — в приказах
+# ФСТЭК (17/21/235/239 и т.п.) за ним обычно идёт таблица базового
+# набора мер защиты, но коды мер в ней (ИАФ.1, УПД.2, ЗНИ.8 и т.д.) не
+# совпадают с форматом NUMBERED_CLAUSE_RE, поэтому без отдельной
+# обработки вся таблица "слипается" с последним распознанным пунктом
+# основного текста — и получает неверную, вводящую в заблуждение метку.
+APPENDIX_MARKER_RE = re.compile(r"(?m)^\s*Приложение\b")
+MEASURE_CODE_RE = re.compile(
+    r"(?m)^\s*([А-ЯЁ]{2,4}\.\d{1,2})\s+(?=[А-ЯЁ(])"
 )
 
 MIN_CHUNK_CHARS = 40          # слишком короткие "огрызки" между заголовками пропускаем
@@ -159,19 +169,137 @@ def _split_fallback(text: str, doc_title: str, source_file: str) -> List[Chunk]:
     return chunks
 
 
+def _split_appendix_from_chunk(chunk: Chunk) -> List[Chunk]:
+    """Если внутри чанка затесалось приложение с таблицей мер защиты
+    (см. комментарий к APPENDIX_MARKER_RE) — выделяем его в отдельные
+    чанки по каждому коду меры, вместо того чтобы оставлять всё под
+    неверной меткой исходного (предшествующего) пункта."""
+    m = APPENDIX_MARKER_RE.search(chunk.text)
+    if not m:
+        return [chunk]
+
+    before = chunk.text[:m.start()].strip()
+    appendix_text = chunk.text[m.start():]
+
+    result: List[Chunk] = []
+    if len(before) >= MIN_CHUNK_CHARS:
+        result.append(
+            Chunk(
+                doc_title=chunk.doc_title,
+                source_file=chunk.source_file,
+                label=chunk.label,
+                heading=chunk.heading,
+                text=before,
+                chapter=chunk.chapter,
+            )
+        )
+
+    measure_matches = list(MEASURE_CODE_RE.finditer(appendix_text))
+    if len(measure_matches) < 5:
+        # Не похоже на таблицу мер (коды не распознаны) — не выдумываем
+        # структуру, но хотя бы честно помечаем как "Приложение", а не
+        # оставляем под неверным номером предыдущего пункта.
+        tail = appendix_text.strip()
+        if len(tail) >= MIN_CHUNK_CHARS:
+            result.append(
+                Chunk(
+                    doc_title=chunk.doc_title,
+                    source_file=chunk.source_file,
+                    label="Приложение (без распознанной нумерации — точность ссылки ниже)",
+                    heading=chunk.heading,
+                    text=tail,
+                    chapter=chunk.chapter,
+                )
+            )
+        return result or [chunk]
+
+    for i, mm in enumerate(measure_matches):
+        start = mm.start()
+        end = measure_matches[i + 1].start() if i + 1 < len(measure_matches) else len(appendix_text)
+        body = appendix_text[start:end].strip()
+        if len(body) < MIN_CHUNK_CHARS:
+            continue
+        code = mm.group(1)
+        result.append(
+            Chunk(
+                doc_title=chunk.doc_title,
+                source_file=chunk.source_file,
+                label=f"Приложение, мера {code}",
+                heading="",
+                text=body,
+                chapter=chunk.chapter,
+            )
+        )
+    return result
+
+
+MAX_EMBED_CHUNK_CHARS = 6000
+EMBED_CHUNK_OVERLAP_CHARS = 150
+
+
+def _split_long_text(text: str, max_chars: int, overlap: int) -> List[str]:
+    if len(text) <= max_chars:
+        return [text]
+    parts: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        end = min(pos + max_chars, n)
+        if end < n:
+            nl = text.rfind("\n", pos, end)
+            if nl != -1 and nl > pos + max_chars // 2:
+                end = nl
+        part = text[pos:end].strip()
+        if part:
+            parts.append(part)
+        if end >= n:
+            break
+        pos = max(end - overlap, pos + 1)
+    return parts
+
+
+def _cap_chunk_size(chunk: Chunk) -> List[Chunk]:
+    # Ollama/bge-m3 падает с "the input length exceeds the context length"
+    # даже на обычном русском юридическом тексте в 10-27 тыс. символов
+    # (не только на экстремально длинных кусках) — слишком большой чанк
+    # (например, статья/пункт со множеством подпунктов) режем на части,
+    # сохраняя метку с пометкой "часть N/M", чтобы не терять контент.
+    pieces = _split_long_text(chunk.text, MAX_EMBED_CHUNK_CHARS, EMBED_CHUNK_OVERLAP_CHARS)
+    if len(pieces) <= 1:
+        return [chunk]
+    total = len(pieces)
+    return [
+        Chunk(
+            doc_title=chunk.doc_title,
+            source_file=chunk.source_file,
+            label=f"{chunk.label} (часть {i}/{total})",
+            heading=chunk.heading,
+            text=piece,
+            chapter=chunk.chapter,
+        )
+        for i, piece in enumerate(pieces, start=1)
+    ]
+
+
 def chunk_document(text: str, doc_title: str, source_file: str) -> List[Chunk]:
     """
     Пытается разобрать документ по убывающей точности:
     Статья → нумерованный пункт → запасной вариант по символам.
     Возвращает список Chunk с метаданными, которые заполнил код,
-    а не модель.
+    а не модель. Дополнительно режет слишком длинные чанки, чтобы не
+    упираться в лимит контекста модели эмбеддингов.
     """
     chunks = _split_by_statya(text, doc_title, source_file)
-    if chunks:
-        return chunks
+    if not chunks:
+        chunks = _split_by_numbered_clauses(text, doc_title, source_file)
+    if not chunks:
+        chunks = _split_fallback(text, doc_title, source_file)
 
-    chunks = _split_by_numbered_clauses(text, doc_title, source_file)
-    if chunks:
-        return chunks
+    expanded: List[Chunk] = []
+    for c in chunks:
+        expanded.extend(_split_appendix_from_chunk(c))
 
-    return _split_fallback(text, doc_title, source_file)
+    capped: List[Chunk] = []
+    for c in expanded:
+        capped.extend(_cap_chunk_size(c))
+    return capped

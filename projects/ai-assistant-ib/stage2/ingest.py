@@ -11,6 +11,7 @@
 
 import pathlib
 import sys
+import time
 
 import requests
 from pypdf import PdfReader
@@ -35,18 +36,66 @@ def extract_text(pdf_path: pathlib.Path) -> str:
     return "\n".join(pages)
 
 
-def embed(text: str) -> list:
-    resp = requests.post(
-        f"{OLLAMA_URL}/api/embeddings",
-        json={"model": EMBED_MODEL, "prompt": text},
-        timeout=120,
+def _longest_run_without_whitespace(text: str) -> int:
+    # Проверка гипотезы: аномально длинный "кусок" без пробелов/переносов
+    # (например, мусор от OCR или склеенная таблица) может вызывать сбой
+    # токенизатора модели независимо от общей длины текста.
+    longest = 0
+    current = 0
+    for ch in text:
+        if ch.isspace():
+            current = 0
+        else:
+            current += 1
+            if current > longest:
+                longest = current
+    return longest
+
+
+def embed(text: str, retries: int = 3) -> list:
+    last_detail = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.post(
+                f"{OLLAMA_URL}/api/embeddings",
+                # Явно просим полный контекст bge-m3: без этого Ollama,
+                # похоже, использует дефолтный num_ctx (видимо, около 2048),
+                # и возвращает "the input length exceeds the context length"
+                # даже на обычных по размеру фрагментах (см. STAGE2_PLAN.md).
+                json={
+                    "model": EMBED_MODEL,
+                    "prompt": text,
+                    "options": {"num_ctx": 8192},
+                },
+                timeout=120,
+            )
+        except requests.exceptions.RequestException as exc:
+            last_detail = f"сетевая ошибка: {exc}"
+            if attempt < retries:
+                time.sleep(2 ** (attempt - 1))
+                continue
+            break
+
+        if resp.status_code == 200:
+            data = resp.json()
+            vec = data.get("embedding")
+            if vec:
+                return vec
+            last_detail = f"Ollama вернул 200, но без embedding: {data}"
+        else:
+            # Тело ответа часто содержит куда более конкретную причину,
+            # чем голый "500 Internal Server Error" из raise_for_status().
+            last_detail = f"HTTP {resp.status_code}: {resp.text[:1000]!r}"
+
+        if attempt < retries:
+            time.sleep(2 ** (attempt - 1))
+
+    longest_run = _longest_run_without_whitespace(text)
+    raise RuntimeError(
+        f"{last_detail} (после {retries} попыток; длина текста {len(text)} симв.; "
+        f"самый длинный фрагмент без пробелов: {longest_run} симв.; "
+        f"начало текста: {text[:200]!r})"
     )
-    resp.raise_for_status()
-    data = resp.json()
-    vec = data.get("embedding")
-    if not vec:
-        raise RuntimeError(f"Ollama не вернул эмбеддинг: {data}")
-    return vec
 
 
 def doc_title_from_filename(filename: str) -> str:
@@ -58,7 +107,7 @@ def doc_title_from_filename(filename: str) -> str:
 
 
 def main() -> int:
-    if not DOCS_DIR.exists() or not any(DOCS_DIR.glob("*.pdf")):
+    if not DOCS_DIR.exists() or not any(DOCS_DIR.rglob("*.pdf")):
         print(
             f"Не найдено ни одного PDF в {DOCS_DIR}.\n"
             "Положите туда копии тех же файлов, что загружены в коллекцию "
@@ -68,7 +117,7 @@ def main() -> int:
 
     client = QdrantClient(path=QDRANT_PATH)
 
-    pdf_files = sorted(DOCS_DIR.glob("*.pdf"))
+    pdf_files = sorted(DOCS_DIR.rglob("*.pdf"))
     print(f"Найдено {len(pdf_files)} PDF-файлов в {DOCS_DIR}")
 
     all_points = []
@@ -76,15 +125,15 @@ def main() -> int:
     chunk_stats = {}
 
     for pdf_path in pdf_files:
-        print(f"\n--- {pdf_path.name} ---")
+        print(f"\n--- {pdf_path.relative_to(DOCS_DIR)} ---")
         text = extract_text(pdf_path)
         if not text.strip():
             print("  ⚠ пустой текст (возможно, скан без OCR) — пропущен")
             continue
 
         doc_title = doc_title_from_filename(pdf_path.name)
-        chunks = chunk_document(text, doc_title, pdf_path.name)
-        chunk_stats[pdf_path.name] = (len(chunks), chunks[0].label if chunks else "-")
+        chunks = chunk_document(text, doc_title, str(pdf_path.relative_to(DOCS_DIR)))
+        chunk_stats[str(pdf_path.relative_to(DOCS_DIR))] = (len(chunks), chunks[0].label if chunks else "-")
         print(f"  {len(chunks)} чанков, тип разметки первого чанка: "
               f"{chunks[0].label if chunks else 'нет'}")
 
