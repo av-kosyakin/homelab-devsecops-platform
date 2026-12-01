@@ -213,6 +213,27 @@ def _split_appendix_from_chunk(chunk: Chunk) -> List[Chunk]:
             )
         return result or [chunk]
 
+    # Помимо точных чанков по каждой мере (ниже) добавляем ЕЩЁ ОДИН,
+    # сводный чанк со всей таблицей целиком. Проверено диагностикой:
+    # для широких вопросов вида "какие меры предписаны для уровня N"
+    # отдельные чанки по одной мере (короткие, узкие по смыслу) почти
+    # не попадают в топ выдачи — ни одна из 108 мер приказа №21 не
+    # вошла даже в топ-80. Сводный чанк с более длinным связным текстом
+    # нужен специально для таких вопросов; для точной ссылки на
+    # конкретную меру по-прежнему используются чанки ниже.
+    overview_text = appendix_text.strip()
+    if len(overview_text) >= MIN_CHUNK_CHARS:
+        result.append(
+            Chunk(
+                doc_title=chunk.doc_title,
+                source_file=chunk.source_file,
+                label="Приложение (сводная таблица мер — для общего перечня по уровню, не для точной ссылки на одну меру)",
+                heading="",
+                text=overview_text,
+                chapter=chunk.chapter,
+            )
+        )
+
     for i, mm in enumerate(measure_matches):
         start = mm.start()
         end = measure_matches[i + 1].start() if i + 1 < len(measure_matches) else len(appendix_text)

@@ -24,6 +24,7 @@ from typing import List, Set, Tuple
 
 import requests
 from qdrant_client import QdrantClient
+from qdrant_client.models import Filter, FieldCondition, MatchValue
 
 QDRANT_PATH = "qdrant_data"
 COLLECTION = "ib_docs"
@@ -80,12 +81,56 @@ def embed(text: str) -> list:
     return vec
 
 
+class _Hit:
+    """Единый интерфейс поверх ScoredPoint (из query_points) и Record
+    (из scroll) — чтобы дальнейший код (build_context, substitute_citations,
+    печать источников) не знал, откуда взялся результат. score=None
+    означает "подтянут по совпадению документа", а не по векторному поиску."""
+    __slots__ = ("id", "payload", "score")
+
+    def __init__(self, id, payload, score):
+        self.id = id
+        self.payload = payload
+        self.score = score
+
+
 def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K):
     qvec = embed(question)
     # В qdrant-client 1.10+ client.search() устарел, а в 1.20 убран совсем —
     # актуальный метод query_points() возвращает объект с полем .points.
     response = client.query_points(collection_name=COLLECTION, query=qvec, limit=top_k)
-    return response.points
+    results: List[_Hit] = [_Hit(p.id, p.payload, p.score) for p in response.points]
+
+    # Эвристика "сводный чанк документа": диагностика (diag_rank3/4.py)
+    # показала, что чистый косинусный поиск систематически недооценивает
+    # длинные сводные чанки-таблицы даже при абсолютно точных данных — узкий
+    # пункт того же документа может занять 1-е место, а сводный перечень мер
+    # того же приказа не попасть даже в топ-50. Раз модель эмбеддингов не
+    # улавливает это сходство, подтягиваем сводные чанки не по вектору,
+    # а по точному совпадению документа: если какой-то чанк документа уже
+    # попал в топ-k, значит документ релевантен — значит, его сводные
+    # чанки ("Приложение, сводный перечень...") стоит показать модели тоже,
+    # даже если их собственный вектор отранжировался низко.
+    seen_ids = {r.id for r in results}
+    seen_source_files = {r.payload.get("source_file") for r in results}
+    for sf in seen_source_files:
+        if not sf:
+            continue
+        scrolled, _ = client.scroll(
+            collection_name=COLLECTION,
+            scroll_filter=Filter(must=[FieldCondition(key="source_file", match=MatchValue(value=sf))]),
+            limit=300,
+            with_payload=True,
+        )
+        for point in scrolled:
+            if point.id in seen_ids:
+                continue
+            label = point.payload.get("label", "")
+            if label.startswith("Приложение, сводный перечень"):
+                results.append(_Hit(point.id, point.payload, None))
+                seen_ids.add(point.id)
+
+    return results
 
 
 def build_context(results) -> str:
@@ -170,7 +215,8 @@ def main() -> int:
           f"~{len(SYSTEM_PROMPT)} симв., num_ctx=32768)")
     print("НАЙДЕННЫЕ ИСТОЧНИКИ:")
     for i, r in enumerate(results, start=1):
-        print(f"  [{i}] {r.payload['citation']}  (score={r.score:.3f})")
+        score_str = f"{r.score:.3f}" if r.score is not None else "подтянут по документу"
+        print(f"  [{i}] {r.payload['citation']}  (score={score_str})")
     print("=" * 70)
 
     raw_answer = call_chat(context, question)

@@ -18,7 +18,8 @@ from pypdf import PdfReader
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
 
-from chunking import chunk_document
+from chunking import chunk_document, Chunk, APPENDIX_MARKER_RE, _cap_chunk_size
+from measure_tables import extract_measure_tables, build_chunk_dicts_from_table
 
 DOCS_DIR = pathlib.Path(__file__).parent / "docs"
 QDRANT_PATH = str(pathlib.Path(__file__).parent / "qdrant_data")
@@ -132,8 +133,39 @@ def main() -> int:
             continue
 
         doc_title = doc_title_from_filename(pdf_path.name)
-        chunks = chunk_document(text, doc_title, str(pdf_path.relative_to(DOCS_DIR)))
-        chunk_stats[str(pdf_path.relative_to(DOCS_DIR))] = (len(chunks), chunks[0].label if chunks else "-")
+        rel_path = str(pdf_path.relative_to(DOCS_DIR))
+
+        # Для документов с таблицей "мера x уровень/класс" в приложении
+        # (приказ №21, "Состав и содержание мер 117" и т.п.) структура
+        # восстанавливается по сетке ячеек PDF (pdfplumber), а не обычным
+        # текстовым regex-разбором — иначе пустые ячейки таблицы (мера не
+        # применяется для уровня) неотличимы друг от друга, и для вопроса
+        # вида "какие меры предписаны для уровня N" это может дать неверный
+        # список. См. measure_tables.py.
+        measure_tables = extract_measure_tables(str(pdf_path), doc_title, rel_path)
+        if measure_tables:
+            text_for_regular = text
+            m = APPENDIX_MARKER_RE.search(text)
+            if m:
+                text_for_regular = text[:m.start()]
+            chunks = chunk_document(text_for_regular, doc_title, rel_path)
+            for table in measure_tables:
+                for d in build_chunk_dicts_from_table(table):
+                    raw_chunk = Chunk(
+                        doc_title=doc_title,
+                        source_file=rel_path,
+                        label=d["label"],
+                        heading="",
+                        text=d["text"],
+                        chapter="",
+                    )
+                    chunks.extend(_cap_chunk_size(raw_chunk))
+            print(f"  ✓ таблица мер по {measure_tables[0].column_kind} распознана через pdfplumber "
+                  f"({len(measure_tables[0].rows)} мер, {len(measure_tables[0].column_labels)} столбцов)")
+        else:
+            chunks = chunk_document(text, doc_title, rel_path)
+
+        chunk_stats[rel_path] = (len(chunks), chunks[0].label if chunks else "-")
         print(f"  {len(chunks)} чанков, тип разметки первого чанка: "
               f"{chunks[0].label if chunks else 'нет'}")
 
