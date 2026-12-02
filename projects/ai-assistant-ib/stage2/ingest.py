@@ -34,7 +34,20 @@ def extract_text(pdf_path: pathlib.Path) -> str:
     pages = []
     for page in reader.pages:
         pages.append(page.extract_text() or "")
-    return "\n".join(pages)
+    text = "\n".join(pages)
+
+    # Некоторые PDF — это сканы без текстового слоя (pypdf возвращает
+    # пустоту на каждой странице). Вместо того чтобы молча пропускать такой
+    # документ, проверяем "рядом лежащий" файл с уже распознанным текстом
+    # (сделан заранее через OCR — см. docs/README_OCR.md) и используем его.
+    if not text.strip():
+        ocr_path = pdf_path.with_suffix(".ocr.txt")
+        if ocr_path.exists():
+            ocr_text = ocr_path.read_text(encoding="utf-8")
+            if ocr_text.strip():
+                print(f"  ℹ текстовый слой пуст — использован OCR-файл {ocr_path.name}")
+                return ocr_text
+    return text
 
 
 def _longest_run_without_whitespace(text: str) -> int:

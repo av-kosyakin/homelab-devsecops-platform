@@ -2,7 +2,11 @@
 # открытые нормативные документы, их проще скачать заново, чем хранить
 # в git; qdrant_data — пересоздаётся командой `python3 ingest.py`)
 stage2/qdrant_data/
-stage2/docs/*.pdf
+stage2/docs/**/*.pdf
+# OCR-текст для сканов без текстового слоя (см. ingest.py extract_text()) —
+# та же логика, что и для PDF: открытые документы, проще перегенерировать
+# через tesseract, чем хранить в git.
+stage2/docs/**/*.ocr.txt
 stage2/docs_excluded_needs_ocr/
 stage2/.venv/
 
