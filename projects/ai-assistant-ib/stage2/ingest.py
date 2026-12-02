@@ -10,6 +10,7 @@
 """
 
 import pathlib
+import re
 import sys
 import time
 
@@ -29,6 +30,24 @@ OLLAMA_URL = "http://localhost:11434"
 EMBED_MODEL = "bge-m3"
 
 
+def _looks_garbled(text: str) -> bool:
+    """
+    Грубая, но надёжная проверка: в нашем корпусе документов на русском
+    языке доля кириллических букв среди всех букв должна быть подавляющей
+    (на всех проверенных нормальных документах — 99%+). Если она ниже
+    половины — это не "много терминов на латинице", а признак того, что
+    PDF использует встроенный шрифт с нестандартной (битой) таблицей
+    соответствия кодов символов: pypdf в этом случае извлекает текст, но
+    это не текст, а каша из случайных латинских букв и символов (так было
+    обнаружено у приказов ФСТЭК №235 и №239 — см. docs/README_OCR.md).
+    """
+    letters = re.findall(r"[A-Za-zА-Яа-яЁё]", text)
+    if not letters:
+        return False
+    cyrillic = [c for c in letters if re.match(r"[А-Яа-яЁё]", c)]
+    return (len(cyrillic) / len(letters)) < 0.5
+
+
 def extract_text(pdf_path: pathlib.Path) -> str:
     reader = PdfReader(str(pdf_path))
     pages = []
@@ -36,16 +55,24 @@ def extract_text(pdf_path: pathlib.Path) -> str:
         pages.append(page.extract_text() or "")
     text = "\n".join(pages)
 
-    # Некоторые PDF — это сканы без текстового слоя (pypdf возвращает
-    # пустоту на каждой странице). Вместо того чтобы молча пропускать такой
-    # документ, проверяем "рядом лежащий" файл с уже распознанным текстом
-    # (сделан заранее через OCR — см. docs/README_OCR.md) и используем его.
-    if not text.strip():
+    # Два разных случая приводят к одному и тому же решению — OCR:
+    #   1) PDF — скан без текстового слоя: pypdf возвращает пустоту.
+    #   2) PDF выглядит нормальным, но встроенный шрифт даёт pypdf битую
+    #      кодировку: текст извлекается, но это нечитаемая каша (см.
+    #      _looks_garbled выше). Без этой проверки такой документ молча
+    #      индексируется с мусорным содержимым — ошибки эмбеддинга иногда
+    #      это ловят (слишком длинный повреждённый фрагмент), но далеко
+    #      не всегда: большинство испорченных чанков эмбеддится "успешно",
+    #      просто с бессмысленным содержимым.
+    # В обоих случаях проверяем "рядом лежащий" файл с уже распознанным
+    # через OCR текстом (см. docs/README_OCR.md) и используем его.
+    if not text.strip() or _looks_garbled(text):
         ocr_path = pdf_path.with_suffix(".ocr.txt")
         if ocr_path.exists():
             ocr_text = ocr_path.read_text(encoding="utf-8")
             if ocr_text.strip():
-                print(f"  ℹ текстовый слой пуст — использован OCR-файл {ocr_path.name}")
+                reason = "текстовый слой пуст" if not text.strip() else "текст повреждён (битая кодировка шрифта)"
+                print(f"  ℹ {reason} — использован OCR-файл {ocr_path.name}")
                 return ocr_text
     return text
 
