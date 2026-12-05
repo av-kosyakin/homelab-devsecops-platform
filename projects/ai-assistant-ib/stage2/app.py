@@ -1,0 +1,257 @@
+"""
+ИИ-помощник по документам ИБ — MVP веб-интерфейс (Streamlit).
+
+Тонкая обёртка над query.py: использует ТЕ ЖЕ функции retrieve/build_context/
+call_chat/substitute_citations/find_freeform_references, что и терминальная
+версия, — поведение (ретривал, промпт, подстановка меток [N], проверка
+самодеятельных ссылок модели) идентично; отличается только отображение.
+
+Запуск (из каталога stage2):
+    source .venv/bin/activate
+    streamlit run app.py
+
+Важно: Qdrant работает в локальном файловом режиме (без сервера) — базу
+данных может держать открытой только ОДИН процесс одновременно. Если
+параллельно где-то запущен query.py или другой экземпляр этого приложения,
+при старте будет ошибка блокировки (storage is locked) — закройте его и
+перезапустите streamlit.
+
+Оформление (цвета, favicon, скрытие панели разработчика) настраивается в
+.streamlit/config.toml рядом с этим файлом — он применяется при старте
+сервера, так что после правки темы streamlit нужно перезапустить
+(остановить Ctrl+C и запустить заново), просто обновлением страницы в
+браузере тема не подхватится.
+"""
+
+import pathlib
+import sys
+
+import requests
+import streamlit as st
+from qdrant_client import QdrantClient
+
+# Резолвим относительные пути (qdrant_data) от каталога этого файла, а не от
+# текущей рабочей директории запуска streamlit — иначе "streamlit run app.py"
+# из другого места не найдёт базу знаний.
+BASE_DIR = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE_DIR))
+import query as q  # noqa: E402  (путь должен быть добавлен раньше импорта)
+
+ASSISTANT_AVATAR = "🛡️"
+USER_AVATAR = "🧑‍💻"
+
+EXAMPLE_QUESTIONS = [
+    "Что такое объект критической информационной инфраструктуры согласно 187-ФЗ?",
+    "Что считается персональными данными согласно 152-ФЗ?",
+    "Какие существуют уровни защищённости персональных данных при их обработке в информационных системах?",
+]
+
+st.set_page_config(page_title="ИИ-помощник по документам ИБ", page_icon="🛡️", layout="centered")
+
+
+@st.cache_resource(show_spinner=False)
+def get_client():
+    return QdrantClient(path=str(BASE_DIR / q.QDRANT_PATH))
+
+
+def collection_ready(client) -> bool:
+    try:
+        return client.collection_exists(q.COLLECTION)
+    except Exception:
+        return False
+
+
+@st.cache_resource(show_spinner=False)
+def knowledge_base_stats():
+    """Считает число проиндексированных документов и фрагментов — один раз
+    за время жизни процесса streamlit (база в рамках демо не меняется)."""
+    client = get_client()
+    try:
+        info = client.get_collection(q.COLLECTION)
+        points_count = info.points_count
+    except Exception:
+        return None, None
+    docs = set()
+    try:
+        offset = None
+        while True:
+            points, offset = client.scroll(
+                collection_name=q.COLLECTION, with_payload=["source_file"],
+                limit=500, offset=offset,
+            )
+            for p in points:
+                sf = (p.payload or {}).get("source_file")
+                if sf:
+                    docs.add(sf)
+            if offset is None:
+                break
+    except Exception:
+        return points_count, None
+    return points_count, len(docs)
+
+
+def ollama_status():
+    """Живая проверка на каждый прогон — локальный запрос, задержка
+    пренебрежимо мала, зато статус в сайдбаре всегда актуален."""
+    try:
+        resp = requests.get(f"{q.OLLAMA_URL}/api/tags", timeout=2)
+        resp.raise_for_status()
+        names = {m.get("name", "") for m in resp.json().get("models", [])}
+        have_chat = any(n == q.CHAT_MODEL or n.startswith(q.CHAT_MODEL + ":") for n in names)
+        have_embed = any(n == q.EMBED_MODEL or n.startswith(q.EMBED_MODEL + ":") for n in names)
+        return have_chat, have_embed
+    except Exception:
+        return None, None
+
+
+try:
+    client = get_client()
+    ready = collection_ready(client)
+except Exception as e:
+    st.error(
+        f"Не удалось открыть локальную базу знаний (Qdrant): {e}\n\n"
+        "Если где-то ещё запущен query.py или другой экземпляр этого "
+        "приложения — закройте его (файловая база Qdrant не даёт открыть "
+        "себя из двух процессов одновременно) и перезапустите streamlit."
+    )
+    st.stop()
+
+if not ready:
+    st.error(
+        f"Коллекция «{q.COLLECTION}» не найдена. Сначала выполните индексацию "
+        f"командой `python3 ingest.py` в каталоге stage2."
+    )
+    st.stop()
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+# ---------- Сайдбар: статус, состав базы, быстрые вопросы ----------
+with st.sidebar:
+    st.markdown("### 🛡️ ИИ-помощник по ИБ")
+    st.caption("Локальный RAG-ассистент · работает полностью офлайн, без выхода в интернет")
+
+    st.markdown("**Состояние**")
+    chat_ok, embed_ok = ollama_status()
+    if chat_ok is None:
+        st.markdown("🔴 Ollama недоступен")
+    else:
+        st.markdown(f"{'🟢' if chat_ok else '🟠'} Модель ответов: `{q.CHAT_MODEL}`")
+        st.markdown(f"{'🟢' if embed_ok else '🟠'} Модель эмбеддингов: `{q.EMBED_MODEL}`")
+    st.markdown("🟢 База знаний (Qdrant): подключена")
+
+    points_count, docs_count = knowledge_base_stats()
+    if points_count is not None:
+        c1, c2 = st.columns(2)
+        c1.metric("Документов", docs_count if docs_count is not None else "—")
+        c2.metric("Фрагментов", points_count)
+
+    st.divider()
+    st.markdown("**Примеры вопросов**")
+    for i, eq in enumerate(EXAMPLE_QUESTIONS):
+        if st.button(eq, key=f"example_{i}", use_container_width=True):
+            st.session_state.trigger_question = eq
+            st.rerun()
+
+    st.divider()
+    if st.button("🗑️ Очистить историю", use_container_width=True):
+        st.session_state.messages = []
+        st.rerun()
+
+    st.caption(
+        "Рабочий прототип для апробации. Ответы формируются строго по "
+        "индексированным документам; при отсутствии ответа модель обязана "
+        "сообщить об этом явно."
+    )
+
+# ---------- Основная область: заголовок и история чата ----------
+st.title("🛡️ ИИ-помощник по документам ИБ")
+st.caption(
+    f"Локальный RAG по открытой нормативной базе ИБ · модель {q.CHAT_MODEL} · "
+    f"эмбеддинги {q.EMBED_MODEL} · всё выполняется на этом компьютере, без выхода в интернет."
+)
+
+if not st.session_state.messages:
+    st.info("👋 Задайте вопрос по нормативной базе ИБ внизу или выберите пример слева.")
+
+
+def render_sources(sources, used, suspicious, level_mismatches=None):
+    with st.expander(f"📎 Источники ({len(sources)})"):
+        for i, s in enumerate(sources, start=1):
+            score_str = f"{s['score']:.3f}" if s["score"] is not None else "подтянут по документу"
+            mark = "✅" if i in used else "⚪"
+            st.markdown(f"{mark} **[{i}]** {s['citation']}  _(score: {score_str})_")
+    if suspicious:
+        st.warning(
+            "⚠️ Модель упомянула следующее самостоятельно, в обход системы меток "
+            "[N] — это НЕ подтверждено кодом и требует ручной проверки по "
+            "первоисточнику:\n\n" + "\n".join(f"- «{s}»" for s in suspicious)
+        )
+    if level_mismatches:
+        lines = [
+            f"- [{idx}] {label}: текст говорит про «{ctx_level}-й уровень», но {reason}"
+            for idx, label, ctx_level, reason in level_mismatches
+        ]
+        st.warning(
+            "⚠️ Похоже, модель привязала фрагмент не к тому уровню/категории "
+            "(сверено по метаданным источника, а не по словам модели):\n\n"
+            + "\n".join(lines)
+        )
+
+
+for msg in st.session_state.messages:
+    avatar = ASSISTANT_AVATAR if msg["role"] == "assistant" else USER_AVATAR
+    with st.chat_message(msg["role"], avatar=avatar):
+        st.markdown(msg["content"])
+        if msg["role"] == "assistant" and "sources" in msg:
+            render_sources(msg["sources"], msg["used"], msg["suspicious"], msg.get("level_mismatches"))
+
+trigger = st.session_state.pop("trigger_question", None)
+typed = st.chat_input("Задайте вопрос по нормативной базе ИБ…")
+question = typed or trigger
+
+if question:
+    st.session_state.messages.append({"role": "user", "content": question})
+    with st.chat_message("user", avatar=USER_AVATAR):
+        st.markdown(question)
+
+    with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+        with st.spinner("Ищу в базе знаний и формирую ответ…"):
+            try:
+                results = q.retrieve(client, question)
+            except Exception as e:
+                error_text = f"Ошибка при обращении к Ollama/Qdrant на этапе поиска: {e}"
+                st.error(error_text)
+                st.session_state.messages.append({"role": "assistant", "content": error_text})
+                st.stop()
+
+            if not results:
+                answer_text = "Ничего не найдено в индексе по этому вопросу."
+                st.markdown(answer_text)
+                st.session_state.messages.append({"role": "assistant", "content": answer_text})
+            else:
+                context = q.build_context(results)
+                try:
+                    raw_answer = q.call_chat(context, question)
+                except Exception as e:
+                    error_text = f"Ошибка при обращении к модели {q.CHAT_MODEL} через Ollama: {e}"
+                    st.error(error_text)
+                    st.session_state.messages.append({"role": "assistant", "content": error_text})
+                    st.stop()
+
+                final_answer, used = q.substitute_citations(raw_answer, results)
+                suspicious = q.find_freeform_references(final_answer)
+                level_mismatches = q.find_level_mismatches(final_answer, results)
+                sources = [{"citation": r.payload["citation"], "score": r.score} for r in results]
+
+                st.markdown(final_answer)
+                render_sources(sources, used, suspicious, level_mismatches)
+
+                st.session_state.messages.append({
+                    "role": "assistant",
+                    "content": final_answer,
+                    "sources": sources,
+                    "used": used,
+                    "suspicious": suspicious,
+                    "level_mismatches": level_mismatches,
+                })

@@ -66,6 +66,18 @@ MEASURE_CODE_RE = re.compile(
     r"(?m)^\s*([А-ЯЁ]{2,4}\.\d{1,2})\s+(?=[А-ЯЁ(])"
 )
 
+# Нумерованное определение внутри статьи вида "7) объекты ... ;" —
+# та же идея, что и у APPENDIX_MARKER_RE/MEASURE_CODE_RE выше: статья
+# "Основные понятия" сваливает сразу несколько терминов в один чанк,
+# и редкий термин (например, подпункт 7 из восьми) проигрывает по
+# векторной похожести короткому, однофокусному пункту другого документа,
+# который буквально повторяет искомую фразу. Подтверждено диагностикой
+# (diag_rank5.py, декабрь 2026): целый чанк "Статья 2" 187-ФЗ попадает
+# только на 20-22 место в выдаче на вопрос "что такое объект КИИ",
+# тогда как короткие пункты приказа №239 — в топ-2.
+DEFINITION_ITEM_RE = re.compile(r"(?m)^\s*(\d{1,2})\)\s+(?=[а-яёА-ЯЁ])")
+MIN_DEFINITION_ITEMS = 3
+
 MIN_CHUNK_CHARS = 40          # слишком короткие "огрызки" между заголовками пропускаем
 MAX_FALLBACK_CHUNK_CHARS = 1500
 FALLBACK_OVERLAP_CHARS = 200
@@ -119,13 +131,42 @@ def _split_by_numbered_clauses(text: str, doc_title: str, source_file: str) -> L
         return []
 
     chunks: List[Chunk] = []
+    section = 0
+    section_heading = ""
+    prev_major = None
     for i, m in enumerate(matches):
         start = m.start()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         body = text[start:end].strip()
-        if len(body) < MIN_CHUNK_CHARS:
-            continue
         clause_num = m.group(1)
+        try:
+            major = int(clause_num.split(".")[0])
+        except ValueError:
+            major = None
+
+        # Некоторые документы внутри ОДНОГО файла содержат две независимо
+        # пронумерованные части (классический случай — постановления
+        # Правительства: сам текст постановления, "1. Утвердить...,
+        # 2. Признать утратившим силу...", и приложенные к нему Требования,
+        # которые начинают СВОЮ нумерацию заново с "1. Настоящий документ
+        # устанавливает..."). Подтверждено на ПП №1119 (декабрь 2026):
+        # без этой проверки обе части получали одинаковые метки "п. 1" и
+        # "п. 2" — ссылка становилась неоднозначной (неясно, к какому из
+        # двух разных текстов она относится). Если номер пункта вдруг
+        # "скатился назад" — считаем, что началась новая пронумерованная
+        # часть документа, и используем текст прямо перед новым "1." как
+        # заголовок раздела (обычно это что-то вроде "ТРЕБОВАНИЯ к защите
+        # персональных данных...").
+        if prev_major is not None and major is not None and major < prev_major:
+            section += 1
+            preceding = text[max(0, start - 300):start].strip()
+            candidate = preceding.splitlines()[-1].strip() if preceding else ""
+            section_heading = candidate if candidate and len(candidate) <= 120 else f"раздел {section + 1} документа"
+
+        if len(body) < MIN_CHUNK_CHARS:
+            prev_major = major if major is not None else prev_major
+            continue
+
         chunks.append(
             Chunk(
                 doc_title=doc_title,
@@ -133,8 +174,10 @@ def _split_by_numbered_clauses(text: str, doc_title: str, source_file: str) -> L
                 label=f"п. {clause_num}",
                 heading="",
                 text=body,
+                chapter=section_heading if section > 0 else "",
             )
         )
+        prev_major = major if major is not None else prev_major
     return chunks
 
 
@@ -167,6 +210,46 @@ def _split_fallback(text: str, doc_title: str, source_file: str) -> List[Chunk]:
             break
         pos = max(end - FALLBACK_OVERLAP_CHARS, pos + 1)
     return chunks
+
+
+def _split_definitions_from_chunk(chunk: Chunk) -> List[Chunk]:
+    """Если статья — это пронумерованный список определений ("1) ...;
+    2) ...; ... N) ...;"), режем её на отдельные чанки по одному термину,
+    ДОПОЛНИТЕЛЬНО сохраняя один сводный чанк со всей статьёй целиком (как
+    и для таблицы мер в _split_appendix_from_chunk) — на случай вопросов
+    про статью в целом, а не про конкретный термин."""
+    matches = list(DEFINITION_ITEM_RE.finditer(chunk.text))
+    if len(matches) < MIN_DEFINITION_ITEMS:
+        return [chunk]
+
+    result: List[Chunk] = [
+        Chunk(
+            doc_title=chunk.doc_title,
+            source_file=chunk.source_file,
+            label=f"{chunk.label} (все понятия целиком)",
+            heading=chunk.heading,
+            text=chunk.text,
+            chapter=chunk.chapter,
+        )
+    ]
+    for i, m in enumerate(matches):
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(chunk.text)
+        body = chunk.text[start:end].strip()
+        if len(body) < MIN_CHUNK_CHARS:
+            continue
+        item_num = m.group(1)
+        result.append(
+            Chunk(
+                doc_title=chunk.doc_title,
+                source_file=chunk.source_file,
+                label=f"{chunk.label}, подпункт {item_num}",
+                heading=chunk.heading,
+                text=body,
+                chapter=chunk.chapter,
+            )
+        )
+    return result
 
 
 def _split_appendix_from_chunk(chunk: Chunk) -> List[Chunk]:
@@ -320,7 +403,11 @@ def chunk_document(text: str, doc_title: str, source_file: str) -> List[Chunk]:
     for c in chunks:
         expanded.extend(_split_appendix_from_chunk(c))
 
-    capped: List[Chunk] = []
+    with_definitions: List[Chunk] = []
     for c in expanded:
+        with_definitions.extend(_split_definitions_from_chunk(c))
+
+    capped: List[Chunk] = []
+    for c in with_definitions:
         capped.extend(_cap_chunk_size(c))
     return capped

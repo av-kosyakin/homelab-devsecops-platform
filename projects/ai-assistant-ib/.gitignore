@@ -14,3 +14,7 @@ stage2/.venv/
 __pycache__/
 *.pyc
 .DS_Store
+# Дубликаты, исключённые из индексации (см. stage2/docs_excluded_duplicates/README.md) —
+# та же логика: открытые документы, проще перескачать, чем хранить в git.
+stage2/docs_excluded_duplicates/**/*.pdf
+stage2/docs_excluded_duplicates/**/*.ocr.txt
