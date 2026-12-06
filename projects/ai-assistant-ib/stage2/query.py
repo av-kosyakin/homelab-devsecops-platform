@@ -245,6 +245,40 @@ LEVEL_IN_LABEL_RE = re.compile(r"уровень\w*\s*(?:защищенности
 LEVEL_IN_TEXT_RE = re.compile(r"(?:(\d)\s*-?\s*й?\s*уровень|уровень\w*\s*(?:защищенности\s*)?(\d))", re.IGNORECASE)
 
 
+CITATION_BRACKET_RE = re.compile(r"\[\d+\s*—[^\]]*\]")
+
+
+def _iter_citation_contexts(answer_with_citations: str, results):
+    """Общий первый проход для find_level_mismatches и find_reused_citations:
+    по абзацам (разбивка по "\n\n") находит все вставленные метки [N — ...]
+    вместе с (а) номером абзаца, в котором метка встретилась, и (б)
+    "заявленным" уровнем — последним числом вида "N-й уровень"/"уровень N"
+    в тексте абзаца ПЕРЕД самой меткой. Номер абзаца нужен, чтобы в
+    интерфейсе можно было показать предупреждение сразу под тем пунктом
+    ответа, где случилась путаница, а не одним общим блоком в конце.
+
+    ВАЖНО (найдено на живом тесте, декабрь 2026): из текста ПЕРЕД меткой
+    сначала вырезаются уже вставленные другие метки [N — метка]. Без этого
+    собственная метка ОДНОЙ цитаты ("...для уровень защищенности 3") может
+    "протечь" в контекст и исказить заявленный уровень для СЛЕДУЮЩЕЙ цитаты
+    в том же абзаце — например, подряд идущие [10 — ...уровень 3], [12 —
+    ...уровень 2] без фикса давали для [12] ложное "ctx_level=3" (из метки
+    [10]) вместо подлинного уровня, заявленного моделью в заголовке абзаца
+    ("Уровень 2"), и [12] ошибочно попадал в несоответствия, хотя на самом
+    деле полностью совпадал и с заголовком, и со своей меткой."""
+    id_to_payload = {i: r.payload for i, r in enumerate(results, start=1)}
+    paragraphs = answer_with_citations.split("\n\n")
+    for para_i, para in enumerate(paragraphs):
+        for m in re.finditer(r"\[(\d+)\s*—([^\]]*)\]", para):
+            idx = int(m.group(1))
+            payload = id_to_payload.get(idx, {})
+            context_before = CITATION_BRACKET_RE.sub("", para[:m.start()])
+            ctx_level = None
+            for cm in LEVEL_IN_TEXT_RE.finditer(context_before):
+                ctx_level = cm.group(1) or cm.group(2)  # последнее упоминание перед меткой
+            yield para_i, idx, payload, ctx_level
+
+
 def find_level_mismatches(answer_with_citations: str, results) -> list:
     """Доп. проверка, которая не полагается на то, что модель сама сверит
     номер уровня в своей фразе с номером уровня в источнике, на который она
@@ -257,31 +291,23 @@ def find_level_mismatches(answer_with_citations: str, results) -> list:
     что сказано в тексте ответа, и тем, что сам источник утверждает о себе
     в своей же метке — такое можно проверить программно, не доверяя тому,
     что модель будет аккуратна (рекомендация об этом же есть в правиле 7
-    системного промпта, но соблюдается не всегда)."""
-    id_to_payload = {i: r.payload for i, r in enumerate(results, start=1)}
+    системного промпта, но соблюдается не всегда).
 
+    Возвращает список (para_i, idx, label, ctx_level, reason) — para_i
+    добавлен в декабре 2026 вместе с find_reused_citations ниже, чтобы
+    интерфейс мог показать предупреждение рядом с нужным абзацем."""
     mismatches = []
-    for m in re.finditer(r"\[(\d+)\s*—([^\]]*)\]", answer_with_citations):
-        idx = int(m.group(1))
-        payload = id_to_payload.get(idx, {})
-        label = payload.get("label", "")
-        text = payload.get("text", "")
-
-        # Контекст — последний абзац текста ПЕРЕД меткой (чтобы не путать с
-        # уровнем, упомянутым в предыдущем, не относящемся сюда абзаце).
-        context_before = answer_with_citations[:m.start()]
-        para = context_before.split("\n\n")[-1]
-        ctx_level = None
-        for cm in LEVEL_IN_TEXT_RE.finditer(para):
-            ctx_level = cm.group(1) or cm.group(2)  # берём последнее упоминание перед меткой
+    for para_i, idx, payload, ctx_level in _iter_citation_contexts(answer_with_citations, results):
         if not ctx_level:
             continue
+        label = payload.get("label", "")
+        text = payload.get("text", "")
 
         label_match = LEVEL_IN_LABEL_RE.search(label)
         if label_match:
             # Источник сам называет уровень в своей метке — сверяем напрямую.
             if label_match.group(1) != ctx_level:
-                mismatches.append((idx, label.strip(), ctx_level, "в своей метке источник называет другой уровень"))
+                mismatches.append((para_i, idx, label.strip(), ctx_level, "в своей метке источник называет другой уровень"))
             continue
 
         # Метка уровень не называет (например, просто "п. 2") — тогда
@@ -295,8 +321,46 @@ def find_level_mismatches(answer_with_citations: str, results) -> list:
         # а "уровня"/"уровне") ложно считаются отсутствием слова вообще.
         low = text.lower()
         if "уровен" not in low and "уровн" not in low:
-            mismatches.append((idx, label.strip(), ctx_level, "в тексте источника вообще нет слова «уровень»"))
+            mismatches.append((para_i, idx, label.strip(), ctx_level, "в тексте источника вообще нет слова «уровень»"))
     return mismatches
+
+
+def find_reused_citations(answer_with_citations: str, results) -> list:
+    """Вторая код-проверка (декабрь 2026), на другой паттерн ошибки, чем
+    find_level_mismatches: модель привязывает ОДИН И ТОТ ЖЕ источник сразу к
+    НЕСКОЛЬКИМ разным уровням в пределах одного ответа. Пример из живого
+    теста: фрагмент [12] ("21 приказ ФСТЭК, ...для уровень защищенности 2")
+    сначала корректно процитирован под заголовком "2-й уровень", а затем
+    повторно — уже под "3-й уровень". find_level_mismatches такое не ловит,
+    если в этом конкретном месте метка/текст фрагмента сами по себе не
+    противоречат заявленному уровню (как было с [12] под 2-м уровнем, где
+    всё совпадает) — противоречие тут не в паре (абзац, источник), а в том,
+    что источник вообще встречается больше одного раза под разными
+    заявленными уровнями, а один норматив не может обосновывать сразу два
+    разных уровня защищённости.
+
+    Возвращает список (para_i, idx, label, ctx_level, levels_seen) для
+    каждого повторного (не первого) использования источника под другим
+    уровнем, чем при первом упоминании."""
+    occurrences: dict = {}
+    labels: dict = {}
+    for para_i, idx, payload, ctx_level in _iter_citation_contexts(answer_with_citations, results):
+        if not ctx_level:
+            continue
+        occurrences.setdefault(idx, []).append((para_i, ctx_level))
+        labels[idx] = payload.get("label", "").strip()
+
+    reused = []
+    for idx, occ in occurrences.items():
+        levels_seen = sorted({lvl for _, lvl in occ})
+        if len(levels_seen) < 2:
+            continue
+        first_para = occ[0][0]
+        for para_i, ctx_level in occ:
+            if para_i == first_para:
+                continue
+            reused.append((para_i, idx, labels[idx], ctx_level, levels_seen))
+    return reused
 
 
 def find_freeform_references(answer_with_citations: str) -> list:
@@ -374,9 +438,20 @@ def main() -> int:
         print("\n⚠ ВНИМАНИЕ — похоже, модель привязала фрагмент не к тому "
               "уровню/категории (сверено по метаданным источника, а не по "
               "словам модели):")
-        for idx, label, ctx_level, reason in level_mismatches:
+        for _para_i, idx, label, ctx_level, reason in level_mismatches:
             print(f"  - [{idx}] {label}: текст говорит про «{ctx_level}-й уровень», "
                   f"но {reason}")
+
+    reused_citations = find_reused_citations(final_answer, results)
+    if reused_citations:
+        print("\n⚠ ВНИМАНИЕ — один и тот же источник процитирован под "
+              "РАЗНЫМИ уровнями в одном ответе (сами по себе метки [N] "
+              "этого не запрещают, но один норматив не может обосновывать "
+              "сразу два уровня):")
+        for _para_i, idx, label, ctx_level, levels_seen in reused_citations:
+            levels_str = ", ".join(levels_seen)
+            print(f"  - [{idx}] {label}: процитирован под «{ctx_level}-й уровень», "
+                  f"но этот же источник уже встречался в ответе под уровнями: {levels_str}")
 
     return 0
 

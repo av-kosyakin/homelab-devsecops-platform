@@ -175,7 +175,44 @@ if not st.session_state.messages:
     st.info("👋 Задайте вопрос по нормативной базе ИБ внизу или выберите пример слева.")
 
 
-def render_sources(sources, used, suspicious, level_mismatches=None):
+def render_answer_with_inline_warnings(answer, level_mismatches, reused_citations):
+    """Показывает ответ по абзацам и сразу под тем абзацем, где обнаружено
+    несоответствие уровня или повторное использование одного источника под
+    разными уровнями, выводит предупреждение — вместо одного общего блока
+    в конце всего ответа (как было раньше, декабрь 2026). Так понятнее, к
+    какому именно пункту относится предупреждение, когда ответ разбит на
+    несколько уровней/пунктов."""
+    mismatches_by_para: dict = {}
+    for para_i, idx, label, ctx_level, reason in level_mismatches:
+        mismatches_by_para.setdefault(para_i, []).append(
+            f"[{idx}] {label}: текст говорит про «{ctx_level}-й уровень», но {reason}"
+        )
+    reused_by_para: dict = {}
+    for para_i, idx, label, ctx_level, levels_seen in reused_citations:
+        levels_str = ", ".join(levels_seen)
+        reused_by_para.setdefault(para_i, []).append(
+            f"[{idx}] {label}: процитирован под «{ctx_level}-й уровень», но этот же "
+            f"источник уже встречался в ответе под уровнями: {levels_str}"
+        )
+
+    paragraphs = answer.split("\n\n")
+    for para_i, para in enumerate(paragraphs):
+        st.markdown(para)
+        if para_i in mismatches_by_para:
+            st.warning(
+                "⚠️ Похоже, модель привязала фрагмент не к тому уровню/категории "
+                "(сверено по метаданным источника, а не по словам модели):\n\n"
+                + "\n".join(f"- {line}" for line in mismatches_by_para[para_i])
+            )
+        if para_i in reused_by_para:
+            st.warning(
+                "⚠️ Один и тот же источник процитирован под разными уровнями в "
+                "этом ответе:\n\n"
+                + "\n".join(f"- {line}" for line in reused_by_para[para_i])
+            )
+
+
+def render_sources(sources, used, suspicious):
     with st.expander(f"📎 Источники ({len(sources)})"):
         for i, s in enumerate(sources, start=1):
             score_str = f"{s['score']:.3f}" if s["score"] is not None else "подтянут по документу"
@@ -187,24 +224,18 @@ def render_sources(sources, used, suspicious, level_mismatches=None):
             "[N] — это НЕ подтверждено кодом и требует ручной проверки по "
             "первоисточнику:\n\n" + "\n".join(f"- «{s}»" for s in suspicious)
         )
-    if level_mismatches:
-        lines = [
-            f"- [{idx}] {label}: текст говорит про «{ctx_level}-й уровень», но {reason}"
-            for idx, label, ctx_level, reason in level_mismatches
-        ]
-        st.warning(
-            "⚠️ Похоже, модель привязала фрагмент не к тому уровню/категории "
-            "(сверено по метаданным источника, а не по словам модели):\n\n"
-            + "\n".join(lines)
-        )
 
 
 for msg in st.session_state.messages:
     avatar = ASSISTANT_AVATAR if msg["role"] == "assistant" else USER_AVATAR
     with st.chat_message(msg["role"], avatar=avatar):
-        st.markdown(msg["content"])
         if msg["role"] == "assistant" and "sources" in msg:
-            render_sources(msg["sources"], msg["used"], msg["suspicious"], msg.get("level_mismatches"))
+            render_answer_with_inline_warnings(
+                msg["content"], msg.get("level_mismatches", []), msg.get("reused_citations", [])
+            )
+            render_sources(msg["sources"], msg["used"], msg["suspicious"])
+        else:
+            st.markdown(msg["content"])
 
 trigger = st.session_state.pop("trigger_question", None)
 typed = st.chat_input("Задайте вопрос по нормативной базе ИБ…")
@@ -242,10 +273,11 @@ if question:
                 final_answer, used = q.substitute_citations(raw_answer, results)
                 suspicious = q.find_freeform_references(final_answer)
                 level_mismatches = q.find_level_mismatches(final_answer, results)
+                reused_citations = q.find_reused_citations(final_answer, results)
                 sources = [{"citation": r.payload["citation"], "score": r.score} for r in results]
 
-                st.markdown(final_answer)
-                render_sources(sources, used, suspicious, level_mismatches)
+                render_answer_with_inline_warnings(final_answer, level_mismatches, reused_citations)
+                render_sources(sources, used, suspicious)
 
                 st.session_state.messages.append({
                     "role": "assistant",
@@ -254,4 +286,5 @@ if question:
                     "used": used,
                     "suspicious": suspicious,
                     "level_mismatches": level_mismatches,
+                    "reused_citations": reused_citations,
                 })
