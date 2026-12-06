@@ -175,13 +175,22 @@ if not st.session_state.messages:
     st.info("👋 Задайте вопрос по нормативной базе ИБ внизу или выберите пример слева.")
 
 
-def render_answer_with_inline_warnings(answer, level_mismatches, reused_citations):
+def render_answer_with_inline_warnings(
+    answer, level_mismatches, reused_citations, document_mismatches=None, coverage_warning=""
+):
     """Показывает ответ по абзацам и сразу под тем абзацем, где обнаружено
-    несоответствие уровня или повторное использование одного источника под
-    разными уровнями, выводит предупреждение — вместо одного общего блока
-    в конце всего ответа (как было раньше, декабрь 2026). Так понятнее, к
-    какому именно пункту относится предупреждение, когда ответ разбит на
-    несколько уровней/пунктов."""
+    несоответствие уровня, повторное использование одного источника под
+    разными уровнями, или подмена документа (модель называет не тот
+    документ, что процитирован), выводит предупреждение — вместо одного
+    общего блока в конце всего ответа. coverage_warning — отдельный,
+    самый серьёзный случай (модель вообще не процитировала ни одного
+    источника через [N]) — он не привязан к конкретному абзацу и
+    показывается один раз, ПЕРЕД всем ответом, как более заметное
+    предупреждение (st.error, а не st.warning)."""
+    if coverage_warning:
+        st.error(f"🚫 {coverage_warning}")
+
+    document_mismatches = document_mismatches or []
     mismatches_by_para: dict = {}
     for para_i, idx, label, ctx_level, reason in level_mismatches:
         mismatches_by_para.setdefault(para_i, []).append(
@@ -193,6 +202,12 @@ def render_answer_with_inline_warnings(answer, level_mismatches, reused_citation
         reused_by_para.setdefault(para_i, []).append(
             f"[{idx}] {label}: процитирован под «{ctx_level}-й уровень», но этот же "
             f"источник уже встречался в ответе под уровнями: {levels_str}"
+        )
+    doc_mismatches_by_para: dict = {}
+    for para_i, idx, label, claimed, doc_num_label in document_mismatches:
+        doc_mismatches_by_para.setdefault(para_i, []).append(
+            f"[{idx}] {label}: в тексте упомянут документ №{claimed}, но источник за "
+            f"меткой — документ №{doc_num_label}"
         )
 
     paragraphs = answer.split("\n\n")
@@ -209,6 +224,13 @@ def render_answer_with_inline_warnings(answer, level_mismatches, reused_citation
                 "⚠️ Один и тот же источник процитирован под разными уровнями в "
                 "этом ответе:\n\n"
                 + "\n".join(f"- {line}" for line in reused_by_para[para_i])
+            )
+        if para_i in doc_mismatches_by_para:
+            st.warning(
+                "⚠️ Похоже, модель называет один документ, а процитированный "
+                "фрагмент относится к другому (сверено по номеру документа в "
+                "метаданных):\n\n"
+                + "\n".join(f"- {line}" for line in doc_mismatches_by_para[para_i])
             )
 
 
@@ -231,7 +253,11 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"], avatar=avatar):
         if msg["role"] == "assistant" and "sources" in msg:
             render_answer_with_inline_warnings(
-                msg["content"], msg.get("level_mismatches", []), msg.get("reused_citations", [])
+                msg["content"],
+                msg.get("level_mismatches", []),
+                msg.get("reused_citations", []),
+                msg.get("document_mismatches", []),
+                msg.get("coverage_warning", ""),
             )
             render_sources(msg["sources"], msg["used"], msg["suspicious"])
         else:
@@ -274,9 +300,14 @@ if question:
                 suspicious = q.find_freeform_references(final_answer)
                 level_mismatches = q.find_level_mismatches(final_answer, results)
                 reused_citations = q.find_reused_citations(final_answer, results)
+                document_mismatches = q.find_document_mismatches(final_answer, results)
+                coverage_warning = q.citation_coverage_warning(used, results)
                 sources = [{"citation": r.payload["citation"], "score": r.score} for r in results]
 
-                render_answer_with_inline_warnings(final_answer, level_mismatches, reused_citations)
+                render_answer_with_inline_warnings(
+                    final_answer, level_mismatches, reused_citations,
+                    document_mismatches, coverage_warning,
+                )
                 render_sources(sources, used, suspicious)
 
                 st.session_state.messages.append({
@@ -287,4 +318,6 @@ if question:
                     "suspicious": suspicious,
                     "level_mismatches": level_mismatches,
                     "reused_citations": reused_citations,
+                    "document_mismatches": document_mismatches,
+                    "coverage_warning": coverage_warning,
                 })
