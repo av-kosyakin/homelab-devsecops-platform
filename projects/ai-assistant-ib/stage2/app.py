@@ -36,6 +36,7 @@ from qdrant_client import QdrantClient
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 import query as q  # noqa: E402  (путь должен быть добавлен раньше импорта)
+import integrity  # noqa: E402
 
 ASSISTANT_AVATAR = "🛡️"
 USER_AVATAR = "🧑‍💻"
@@ -123,6 +124,30 @@ if not ready:
     )
     st.stop()
 
+# ---------- Контроль целостности моделей (пп. 7.1.8, 7.5.6 СТО-СМИБ-15) ----------
+# Проверяется один раз за сессию браузера (не на каждый rerun), чтобы не
+# дёргать Ollama API на каждое взаимодействие пользователя с интерфейсом.
+if "_integrity_check" not in st.session_state:
+    st.session_state["_integrity_check"] = integrity.check_models([q.CHAT_MODEL, q.EMBED_MODEL])
+integrity_result = st.session_state["_integrity_check"]
+
+if not integrity_result["ok"]:
+    problems = ", ".join(
+        f"{d['model']} ({d['status']})"
+        for d in integrity_result["details"] if d["status"] != "verified"
+    )
+    st.error(
+        f"🚫 Контроль целостности моделей не пройден: {problems}.\n\n"
+        "Согласно пп. 7.1.8 и 7.5.6 СТО–СМИБ–15, работа разрешена только с "
+        "моделями, зарегистрированными в реестре (`model_registry.json`) с "
+        "ожидаемым digest. Запуск остановлен.\n\n"
+        "Если модель ещё не зарегистрирована — выполните `python3 "
+        "register_models.py` после проверки источника. Если digest "
+        "изменился осознанно (обновление модели) — `python3 "
+        "register_models.py --force`."
+    )
+    st.stop()
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -145,6 +170,15 @@ with st.sidebar:
         c1, c2 = st.columns(2)
         c1.metric("Документов", docs_count if docs_count is not None else "—")
         c2.metric("Фрагментов", points_count)
+
+    st.markdown("**Целостность моделей**")
+    _icons = {
+        "verified": "✅", "mismatch": "🚫", "not_registered": "⚪",
+        "not_loaded": "🚫", "ollama_unreachable": "🚫",
+    }
+    for d in integrity_result["details"]:
+        st.caption(f"{_icons.get(d['status'], '⚪')} `{d['model']}` — {d['status']}")
+    st.caption(f"Проверено при запуске сессии: {integrity_result['checked_at']}")
 
     st.divider()
     st.markdown("**Примеры вопросов**")

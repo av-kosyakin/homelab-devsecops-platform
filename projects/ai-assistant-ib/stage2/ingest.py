@@ -21,6 +21,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 
 from chunking import chunk_document, Chunk, APPENDIX_MARKER_RE, _cap_chunk_size
 from measure_tables import extract_measure_tables, build_chunk_dicts_from_table
+import integrity
 
 DOCS_DIR = pathlib.Path(__file__).parent / "docs"
 QDRANT_PATH = str(pathlib.Path(__file__).parent / "qdrant_data")
@@ -148,6 +149,13 @@ def doc_title_from_filename(filename: str) -> str:
 
 
 def main() -> int:
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--confirm-changes", action="store_true",
+                         help="Подтвердить обновление манифеста целостности для документов, "
+                              "чей хеш изменился с прошлой индексации (см. integrity.py)")
+    args = parser.parse_args()
+
     if not DOCS_DIR.exists() or not any(DOCS_DIR.rglob("*.pdf")):
         print(
             f"Не найдено ни одного PDF в {DOCS_DIR}.\n"
@@ -174,6 +182,17 @@ def main() -> int:
 
         doc_title = doc_title_from_filename(pdf_path.name)
         rel_path = str(pdf_path.relative_to(DOCS_DIR))
+
+        integrity_status = integrity.check_document(pdf_path, rel_path)
+        if integrity_status == "changed" and not args.confirm_changes:
+            print(
+                f"  🚫 ВНИМАНИЕ: содержимое файла {rel_path} изменилось с прошлой "
+                f"индексации (не совпадает с зафиксированным хешем в "
+                f"corpus_manifest.json). Документ будет проиндексирован как обычно, "
+                f"но манифест целостности НЕ обновлён — если это ожидаемое изменение "
+                f"(обновлённая редакция документа), повторите запуск с флагом "
+                f"--confirm-changes после того как убедитесь в источнике изменения."
+            )
 
         # Для документов с таблицей "мера x уровень/класс" в приложении
         # (приказ №21, "Состав и содержание мер 117" и т.п.) структура
@@ -206,6 +225,8 @@ def main() -> int:
             chunks = chunk_document(text, doc_title, rel_path)
 
         chunk_stats[rel_path] = (len(chunks), chunks[0].label if chunks else "-")
+        if integrity_status in ("new", "unchanged") or args.confirm_changes:
+            integrity.record_document(pdf_path, rel_path, len(chunks))
         print(f"  {len(chunks)} чанков, тип разметки первого чанка: "
               f"{chunks[0].label if chunks else 'нет'}")
 
