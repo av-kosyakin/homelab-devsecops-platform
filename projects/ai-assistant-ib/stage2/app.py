@@ -37,6 +37,7 @@ BASE_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 import query as q  # noqa: E402  (путь должен быть добавлен раньше импорта)
 import integrity  # noqa: E402
+import quota  # noqa: E402
 
 ASSISTANT_AVATAR = "🛡️"
 USER_AVATAR = "🧑‍💻"
@@ -146,6 +147,7 @@ if not integrity_result["ok"]:
         "изменился осознанно (обновление модели) — `python3 "
         "register_models.py --force`."
     )
+    quota.log_event("integrity_check_failed", "lab-single-user", details=problems)
     st.stop()
 
 if "messages" not in st.session_state:
@@ -179,6 +181,14 @@ with st.sidebar:
     for d in integrity_result["details"]:
         st.caption(f"{_icons.get(d['status'], '⚪')} `{d['model']}` — {d['status']}")
     st.caption(f"Проверено при запуске сессии: {integrity_result['checked_at']}")
+
+    st.markdown("**Квотирование**")
+    _holder = quota.current_holder()
+    if _holder.get("user"):
+        st.caption(f"🟠 обрабатывается запрос пользователя `{_holder['user']}`")
+    else:
+        st.caption("🟢 свободно")
+    st.caption(f"Лимит: {quota.RATE_LIMIT_MAX} запросов / {quota.RATE_WINDOW_SECONDS // 60} мин. на пользователя")
 
     st.divider()
     st.markdown("**Примеры вопросов**")
@@ -306,52 +316,90 @@ if question:
     with st.chat_message("user", avatar=USER_AVATAR):
         st.markdown(question)
 
-    with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
-        with st.spinner("Ищу в базе знаний и формирую ответ…"):
-            try:
-                results = q.retrieve(client, question)
-            except Exception as e:
-                error_text = f"Ошибка при обращении к Ollama/Qdrant на этапе поиска: {e}"
-                st.error(error_text)
-                st.session_state.messages.append({"role": "assistant", "content": error_text})
-                st.stop()
+    # Заглушка до реализации многопользовательской авторизации (п. 7.5.1) —
+    # после неё здесь будет реальный логин из сессии.
+    username = st.session_state.get("username", "lab-single-user")
 
-            if not results:
-                answer_text = "Ничего не найдено в индексе по этому вопросу."
-                st.markdown(answer_text)
-                st.session_state.messages.append({"role": "assistant", "content": answer_text})
-            else:
-                context = q.build_context(results)
+    # ---------- Квотирование и регистрация событий (пп. 7.5.4, 7.5.5) ----------
+    allowed_rate, rate_count = quota.check_rate_limit(username)
+    if not allowed_rate:
+        quota.log_event("query_blocked_rate_limit", username, question=question, window_count=rate_count)
+        msg = (
+            f"🚫 Превышен лимит запросов ({quota.RATE_LIMIT_MAX} за "
+            f"{quota.RATE_WINDOW_SECONDS // 60} мин.). Подождите и повторите."
+        )
+        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+            st.error(msg)
+        st.session_state.messages.append({"role": "assistant", "content": msg})
+        st.stop()
+
+    if not quota.try_acquire(username):
+        holder = quota.current_holder()
+        quota.log_event("query_blocked_busy", username, question=question, holder=holder.get("user"))
+        msg = "🚫 Система сейчас обрабатывает другой запрос. Подождите завершения и повторите."
+        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+            st.warning(msg)
+        st.session_state.messages.append({"role": "assistant", "content": msg})
+        st.stop()
+
+    quota.log_event("query_submitted", username, question=question, window_count=rate_count)
+    try:
+        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+            with st.spinner("Ищу в базе знаний и формирую ответ…"):
                 try:
-                    raw_answer = q.call_chat(context, question)
+                    results = q.retrieve(client, question)
                 except Exception as e:
-                    error_text = f"Ошибка при обращении к модели {q.CHAT_MODEL} через Ollama: {e}"
+                    error_text = f"Ошибка при обращении к Ollama/Qdrant на этапе поиска: {e}"
                     st.error(error_text)
                     st.session_state.messages.append({"role": "assistant", "content": error_text})
+                    quota.log_event("query_failed", username, stage="retrieve", error=str(e))
                     st.stop()
 
-                final_answer, used = q.substitute_citations(raw_answer, results)
-                suspicious = q.find_freeform_references(final_answer)
-                level_mismatches = q.find_level_mismatches(final_answer, results)
-                reused_citations = q.find_reused_citations(final_answer, results)
-                document_mismatches = q.find_document_mismatches(final_answer, results)
-                coverage_warning = q.citation_coverage_warning(used, results)
-                sources = [{"citation": r.payload["citation"], "score": r.score} for r in results]
+                if not results:
+                    answer_text = "Ничего не найдено в индексе по этому вопросу."
+                    st.markdown(answer_text)
+                    st.session_state.messages.append({"role": "assistant", "content": answer_text})
+                    quota.log_event("query_completed", username, results_count=0)
+                else:
+                    context = q.build_context(results)
+                    try:
+                        raw_answer = q.call_chat(context, question)
+                    except Exception as e:
+                        error_text = f"Ошибка при обращении к модели {q.CHAT_MODEL} через Ollama: {e}"
+                        st.error(error_text)
+                        st.session_state.messages.append({"role": "assistant", "content": error_text})
+                        quota.log_event("query_failed", username, stage="call_chat", error=str(e))
+                        st.stop()
 
-                render_answer_with_inline_warnings(
-                    final_answer, level_mismatches, reused_citations,
-                    document_mismatches, coverage_warning,
-                )
-                render_sources(sources, used, suspicious)
+                    final_answer, used = q.substitute_citations(raw_answer, results)
+                    suspicious = q.find_freeform_references(final_answer)
+                    level_mismatches = q.find_level_mismatches(final_answer, results)
+                    reused_citations = q.find_reused_citations(final_answer, results)
+                    document_mismatches = q.find_document_mismatches(final_answer, results)
+                    coverage_warning = q.citation_coverage_warning(used, results)
+                    sources = [{"citation": r.payload["citation"], "score": r.score} for r in results]
 
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": final_answer,
-                    "sources": sources,
-                    "used": used,
-                    "suspicious": suspicious,
-                    "level_mismatches": level_mismatches,
-                    "reused_citations": reused_citations,
-                    "document_mismatches": document_mismatches,
-                    "coverage_warning": coverage_warning,
-                })
+                    render_answer_with_inline_warnings(
+                        final_answer, level_mismatches, reused_citations,
+                        document_mismatches, coverage_warning,
+                    )
+                    render_sources(sources, used, suspicious)
+
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": final_answer,
+                        "sources": sources,
+                        "used": used,
+                        "suspicious": suspicious,
+                        "level_mismatches": level_mismatches,
+                        "reused_citations": reused_citations,
+                        "document_mismatches": document_mismatches,
+                        "coverage_warning": coverage_warning,
+                    })
+                    quota.log_event(
+                        "query_completed", username, results_count=len(results),
+                        coverage_warning=bool(coverage_warning),
+                        document_mismatches=len(document_mismatches),
+                    )
+    finally:
+        quota.release()
