@@ -38,6 +38,7 @@ sys.path.insert(0, str(BASE_DIR))
 import query as q  # noqa: E402  (путь должен быть добавлен раньше импорта)
 import integrity  # noqa: E402
 import quota  # noqa: E402
+import auth  # noqa: E402
 
 ASSISTANT_AVATAR = "🛡️"
 USER_AVATAR = "🧑‍💻"
@@ -49,6 +50,12 @@ EXAMPLE_QUESTIONS = [
 ]
 
 st.set_page_config(page_title="ИИ-помощник по документам ИБ", page_icon="🛡️", layout="centered")
+
+# ---------- Авторизация (п. 7.5.1 СТО-СМИБ-15) ----------
+# Экран входа — первое, что видит пользователь; до успешного входа
+# ничего из основного интерфейса не отрисовывается и ни одного
+# обращения к Ollama/Qdrant не происходит.
+current_user = auth.render_login_gate()
 
 
 @st.cache_resource(show_spinner=False)
@@ -147,7 +154,7 @@ if not integrity_result["ok"]:
         "изменился осознанно (обновление модели) — `python3 "
         "register_models.py --force`."
     )
-    quota.log_event("integrity_check_failed", "lab-single-user", details=problems)
+    quota.log_event("integrity_check_failed", current_user, details=problems)
     st.stop()
 
 if "messages" not in st.session_state:
@@ -156,6 +163,10 @@ if "messages" not in st.session_state:
 # ---------- Сайдбар: статус, состав базы, быстрые вопросы ----------
 with st.sidebar:
     st.markdown("### 🛡️ ИИ-помощник по ИБ")
+    st.caption(f"Вход: `{current_user}` ({st.session_state.get('role', 'analyst')})")
+    if st.button("Выйти", use_container_width=True):
+        auth.logout(explicit=True)
+        st.rerun()
     st.caption("Локальный RAG-ассистент · работает полностью офлайн, без выхода в интернет")
 
     st.markdown("**Состояние**")
@@ -316,9 +327,7 @@ if question:
     with st.chat_message("user", avatar=USER_AVATAR):
         st.markdown(question)
 
-    # Заглушка до реализации многопользовательской авторизации (п. 7.5.1) —
-    # после неё здесь будет реальный логин из сессии.
-    username = st.session_state.get("username", "lab-single-user")
+    username = current_user
 
     # ---------- Квотирование и регистрация событий (пп. 7.5.4, 7.5.5) ----------
     allowed_rate, rate_count = quota.check_rate_limit(username)
