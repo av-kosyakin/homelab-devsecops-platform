@@ -35,3 +35,8 @@ __pycache__/
 .idea/
 .vscode/
 *.swp
+
+# --- ИИ-помощник ИБ (stage2): секреты авторизации и операционные логи ---
+projects/ai-assistant-ib/stage2/auth_store.json
+projects/ai-assistant-ib/stage2/security_events.log
+projects/ai-assistant-ib/stage2/*.session_token
