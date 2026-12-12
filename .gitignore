@@ -50,3 +50,7 @@ projects/ai-assistant-ib/stage2/qdrant/snapshots_manifest.json
 projects/ai-assistant-ib/stage2/kb_documents.json
 projects/ai-assistant-ib/stage2/qdrant_data*/
 projects/ai-assistant-ib/stage2/bench_results_*.md
+projects/ai-assistant-ib/stage2/supply_chain/
+projects/ai-assistant-ib/stage2/.venv-tools/
+projects/ai-assistant-ib/stage2/requirements.frozen.txt
+projects/ai-assistant-ib/stage2/component_registry.*
