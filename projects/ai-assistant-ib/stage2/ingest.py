@@ -23,6 +23,9 @@ from chunking import chunk_document, Chunk, APPENDIX_MARKER_RE, _cap_chunk_size
 from measure_tables import extract_measure_tables, build_chunk_dicts_from_table
 import integrity
 import content_filter as cf
+import kb_store
+import kb_register
+import quota
 
 DOCS_DIR = pathlib.Path(__file__).parent / "docs"
 QDRANT_PATH = str(pathlib.Path(__file__).parent / "qdrant_data")
@@ -168,7 +171,9 @@ def main() -> int:
         )
         return 1
 
-    client = QdrantClient(path=QDRANT_PATH)
+    client = kb_store.get_client()  # сервер Qdrant (п. 7.3.2), а не локальный режим с pickle
+    register = kb_register.load()
+    skipped_unapproved = []
 
     pdf_files = sorted(DOCS_DIR.rglob("*.pdf"))
     print(f"Найдено {len(pdf_files)} PDF-файлов в {DOCS_DIR}")
@@ -188,6 +193,15 @@ def main() -> int:
 
         doc_title = doc_title_from_filename(pdf_path.name)
         rel_path = str(pdf_path.relative_to(DOCS_DIR))
+
+        # Индексируются только документы из реестра с совпадающей контрольной
+        # суммой (пп. 7.2.1, 7.2.9): решение о включении принимает человек.
+        reg_status = kb_register.status(rel_path, pdf_path, register)
+        if reg_status != "approved":
+            why = "не внесён в реестр" if reg_status == "unregistered" else "изменён после внесения в реестр"
+            print(f"  🚫 пропущен: {why} (python3 kb_register.py add ...)")
+            skipped_unapproved.append(rel_path)
+            continue
 
         integrity_status = integrity.check_document(pdf_path, rel_path)
         if integrity_status == "changed" and not args.confirm_changes:
@@ -276,17 +290,30 @@ def main() -> int:
         print("\nНичего не проиндексировано — проверьте PDF-файлы.")
         return 1
 
+    import getpass
+    import backup_kb
+    who = getpass.getuser()
     vector_size = len(all_points[0].vector)
     if client.collection_exists(COLLECTION):
+        # Перед пересозданием — снимок прежнего состояния (п. 7.2.9: восстановление на дату).
+        snap = backup_kb.create(client, "автоматически перед переиндексацией (ingest.py)", who)
+        print(f"\n💾 снимок прежней базы знаний: {snap}")
         client.delete_collection(COLLECTION)
     client.create_collection(
         collection_name=COLLECTION,
         vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
     )
-    client.upsert(collection_name=COLLECTION, points=all_points)
+    for i in range(0, len(all_points), 256):  # пачками: лимит размера запроса сервера
+        client.upsert(collection_name=COLLECTION, points=all_points[i:i + 256], wait=True)
+    fp = kb_store.index_fingerprint(client)
+    kb_store.register_index(fp, "переиндексация (ingest.py)", who)
+    quota.log_event("kb_reindexed", who, points=fp["points"], skipped_unapproved=len(skipped_unapproved))
 
     print(f"\nГотово: {len(all_points)} чанков из {len(pdf_files)} файлов "
-          f"записаны в Qdrant ({QDRANT_PATH}, коллекция '{COLLECTION}').")
+          f"записаны в Qdrant ({kb_store.QDRANT_URL}, коллекция '{COLLECTION}'); "
+          f"эталон индекса зарегистрирован.")
+    if skipped_unapproved:
+        print(f"🚫 Пропущено документов вне реестра: {len(skipped_unapproved)}")
     print("\nРазметка по файлам (кол-во чанков / метка первого чанка):")
     for name, (count, first_label) in chunk_stats.items():
         print(f"  {name}: {count} / {first_label}")

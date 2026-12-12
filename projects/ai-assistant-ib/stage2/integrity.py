@@ -215,7 +215,9 @@ PROTECTED_FILES = [
     "app.py", "query.py", "content_filter.py", "quota.py", "auth.py",
     "integrity.py", "chunking.py", "measure_tables.py", "ingest.py",
     "manage_users.py", "register_models.py", "register_config.py",
-    "scan_corpus.py", "admin_panel.py", ".streamlit/config.toml", "requirements.txt",
+    "scan_corpus.py", "admin_panel.py", "kb_store.py", "kb_register.py", "backup_kb.py",
+    "migrate_to_server.py", "setup_qdrant_key.py", "qdrant/docker-compose.yml",
+    ".streamlit/config.toml", "requirements.txt",
 ]
 CONFIG_CHECK_INTERVAL = 300  # секунд между периодическими проверками
 

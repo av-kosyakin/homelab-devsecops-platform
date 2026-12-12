@@ -547,7 +547,8 @@ def main() -> int:
         return 1
     question = " ".join(sys.argv[1:])
 
-    client = QdrantClient(path=QDRANT_PATH)
+    import kb_store
+    client = kb_store.get_client()
     if not client.collection_exists(COLLECTION):
         print("Коллекция не найдена — сначала запустите: python3 ingest.py")
         return 1

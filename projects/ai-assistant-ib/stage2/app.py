@@ -42,6 +42,7 @@ import quota  # noqa: E402
 import auth  # noqa: E402
 import content_filter as cf  # noqa: E402
 import admin_panel  # noqa: E402
+import kb_store  # noqa: E402
 
 ASSISTANT_AVATAR = "🛡️"
 USER_AVATAR = "🧑‍💻"
@@ -74,7 +75,8 @@ _purge_interaction_log_once()
 
 @st.cache_resource(show_spinner=False)
 def get_client():
-    return QdrantClient(path=str(BASE_DIR / q.QDRANT_PATH))
+    # Сервер Qdrant в контейнере (п. 7.3.2): только 127.0.0.1, API-ключ.
+    return kb_store.get_client()
 
 
 def collection_ready(client) -> bool:
@@ -132,10 +134,9 @@ try:
     ready = collection_ready(client)
 except Exception as e:
     st.error(
-        f"Не удалось открыть локальную базу знаний (Qdrant): {e}\n\n"
-        "Если где-то ещё запущен query.py или другой экземпляр этого "
-        "приложения — закройте его (файловая база Qdrant не даёт открыть "
-        "себя из двух процессов одновременно) и перезапустите streamlit."
+        f"Не удалось подключиться к базе знаний (сервер Qdrant {kb_store.QDRANT_URL}): {e}\n\n"
+        "Запустите сервер: `docker compose -f qdrant/docker-compose.yml up -d` "
+        "(в каталоге stage2) и обновите страницу."
     )
     st.stop()
 
@@ -194,6 +195,25 @@ if not config_result["ok"]:
     st.stop()
 st.session_state.pop("_config_fail_logged", None)
 
+# ---------- Контроль целостности индекса базы знаний (пп. 7.2.9, 7.5.6) ----------
+index_result = kb_store.check_index_periodic(client)
+if not index_result["ok"]:
+    detail = ("эталон индекса не зарегистрирован" if index_result["status"] == "not_registered"
+              else f"отпечаток не совпадает (точек: {index_result.get('points')}, "
+                   f"в эталоне: {index_result.get('expected_points')})")
+    if not st.session_state.get("_index_fail_logged"):
+        quota.log_event("index_integrity_failed", current_user, details=detail)
+        st.session_state["_index_fail_logged"] = True
+    st.error(
+        f"🚫 Контроль целостности базы знаний не пройден: {detail}.\n\n"
+        "Индекс изменён в обход ingest.py, backup_kb.py или migrate_to_server.py "
+        "(пп. 7.2.9, 7.5.6 СТО–СМИБ–15). Работа остановлена. Администратору: "
+        "восстановить индекс из снимка (`python3 backup_kb.py list`, `restore`) "
+        "или переиндексировать (`python3 ingest.py`)."
+    )
+    st.stop()
+st.session_state.pop("_index_fail_logged", None)
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -213,7 +233,7 @@ with st.sidebar:
     else:
         st.markdown(f"{'🟢' if chat_ok else '🟠'} Модель ответов: `{q.CHAT_MODEL}`")
         st.markdown(f"{'🟢' if embed_ok else '🟠'} Модель эмбеддингов: `{q.EMBED_MODEL}`")
-    st.markdown("🟢 База знаний (Qdrant): подключена")
+    st.markdown("🟢 База знаний (сервер Qdrant): подключена")
 
     points_count, docs_count = knowledge_base_stats()
     if points_count is not None:
@@ -231,6 +251,8 @@ with st.sidebar:
     st.caption(f"Проверено при запуске сессии: {integrity_result['checked_at']}")
     st.caption(f"✅ конфигурация и системные инструкции — verified "
                f"(эталон {config_result['registered_at']}, проверка {config_result['checked_at']})")
+    st.caption(f"✅ индекс базы знаний — verified ({index_result['points']} точек, "
+               f"проверка {index_result['checked_at']})")
 
     st.markdown("**Квотирование**")
     _holder = quota.current_holder()

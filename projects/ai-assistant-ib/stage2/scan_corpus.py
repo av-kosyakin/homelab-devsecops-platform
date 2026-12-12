@@ -25,6 +25,7 @@ import sys
 from qdrant_client import QdrantClient
 
 import content_filter as cf
+import kb_store
 
 QDRANT_PATH = pathlib.Path(__file__).parent / "qdrant_data"
 COLLECTION = "ib_docs"
@@ -32,10 +33,11 @@ COLLECTION = "ib_docs"
 
 def main() -> int:
     try:
-        client = QdrantClient(path=str(QDRANT_PATH))
+        client = kb_store.get_client()
+        client.get_collections()
     except Exception as exc:  # noqa: BLE001
-        print(f"Не удалось открыть индекс {QDRANT_PATH}: {exc}\n"
-              "Если запущен app.py (Streamlit) — остановите его (Ctrl+C) и повторите.")
+        print(f"Не удалось подключиться к серверу Qdrant {kb_store.QDRANT_URL}: {exc}\n"
+              "Запустите его: docker compose -f qdrant/docker-compose.yml up -d")
         return 2
     if not client.collection_exists(COLLECTION):
         print(f"Коллекция {COLLECTION} не найдена — сначала выполните ingest.py")
