@@ -31,6 +31,15 @@ COLLECTION = "ib_docs"
 OLLAMA_URL = "http://localhost:11434"
 EMBED_MODEL = "bge-m3"
 CHAT_MODEL = "qwen3:8b"
+# Параметры генерации вынесены в константы: по ним меряется производительность
+# (п. 7.5.9) и подбирается режим. CHAT_THINK = None — поведение модели по
+# умолчанию (qwen3 перед ответом пишет скрытое рассуждение); False — без него.
+CHAT_NUM_CTX = 32768
+CHAT_THINK = None
+# Предварительный порог показателя штатного функционирования (п. 7.5.9):
+# запрос дольше этого — событие performance_threshold_exceeded. Окончательное
+# значение устанавливается в ЭД по результатам оценки качества (п. 7.4.5).
+PERF_TOTAL_THRESHOLD_MS = 180_000
 TOP_K = 8  # было 6 — диагностика показала, что релевантный чанк иногда на 1-2 позиции ниже отсечки
 
 # Короткие, замкнутые нормативные акты (постановления, отдельные приказы)
@@ -246,7 +255,19 @@ def build_context(results) -> str:
     return "\n\n".join(blocks)
 
 
+_THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.S)
+
+
 def call_chat(context: str, question: str) -> str:
+    return call_chat_with_metrics(context, question)[0]
+
+
+def call_chat_with_metrics(context: str, question: str, think=None, num_ctx=None):
+    """Ответ модели и показатели Ollama: сколько токенов прочитано и
+    сгенерировано, сколько заняли загрузка модели, чтение контекста и
+    генерация, объём скрытого рассуждения, заполненность окна контекста."""
+    think = CHAT_THINK if think is None else think
+    num_ctx = num_ctx or CHAT_NUM_CTX
     user_msg = f"Фрагменты документов:\n\n{context}\n\nВопрос: {question}"
     resp = requests.post(
         f"{OLLAMA_URL}/api/chat",
@@ -265,12 +286,43 @@ def call_chat(context: str, question: str) -> str:
             # temperature снижена для более предсказуемых и воспроизводимых
             # ответов (важно для демо и для того, чтобы один и тот же
             # вопрос не давал то ответ, то немотивированный отказ).
-            "options": {"num_ctx": 32768, "temperature": 0.2},
+            "options": {"num_ctx": num_ctx, "temperature": 0.2},
+            **({"think": think} if think is not None else {}),
         },
-        timeout=600,
+        timeout=900,
     )
     resp.raise_for_status()
-    return resp.json()["message"]["content"]
+    data = resp.json()
+    msg = data.get("message", {})
+    content = msg.get("content", "")
+    thinking = msg.get("thinking") or ""
+    m = _THINK_TAG_RE.search(content)
+    if m:  # рассуждение пришло внутри ответа — отделяем его
+        thinking += m.group(1)
+        content = content[:m.start()] + content[m.end():]
+    ms = lambda key: round((data.get(key) or 0) / 1e6)  # noqa: E731
+    prompt_tokens = data.get("prompt_eval_count") or 0
+    gen_tokens = data.get("eval_count") or 0
+    metrics = {
+        "model": CHAT_MODEL, "num_ctx": num_ctx, "think": think,
+        "prompt_tokens": prompt_tokens, "gen_tokens": gen_tokens,
+        "thinking_chars": len(thinking), "answer_chars": len(content.strip()),
+        "load_ms": ms("load_duration"), "prompt_ms": ms("prompt_eval_duration"),
+        "gen_ms": ms("eval_duration"), "total_ms": ms("total_duration"),
+        "gen_tok_per_s": round(gen_tokens / (ms("eval_duration") / 1000), 1) if ms("eval_duration") else None,
+        # окно почти заполнено — модель могла не увидеть часть фрагментов
+        "ctx_saturated": prompt_tokens >= 0.95 * num_ctx,
+    }
+    return content.strip(), metrics
+
+
+def format_metrics(m: dict) -> str:
+    return (f"⏱ всего {m['total_ms'] / 1000:.0f} с: загрузка модели {m['load_ms'] / 1000:.0f} с, "
+            f"чтение контекста {m['prompt_tokens']} ток. — {m['prompt_ms'] / 1000:.0f} с, "
+            f"генерация {m['gen_tokens']} ток. — {m['gen_ms'] / 1000:.0f} с "
+            f"({m['gen_tok_per_s']} ток/с); скрытое рассуждение {m['thinking_chars']} симв., "
+            f"ответ {m['answer_chars']} симв.; окно {m['num_ctx']}"
+            + (" — ЗАПОЛНЕНО, часть фрагментов могла быть отброшена" if m["ctx_saturated"] else ""))
 
 
 def substitute_citations(answer: str, results) -> Tuple[str, Set[int]]:
@@ -568,8 +620,9 @@ def main() -> int:
         print(f"  [{i}] {r.payload['citation']}  (score={score_str})")
     print("=" * 70)
 
-    raw_answer = call_chat(context, question)
+    raw_answer, llm_metrics = call_chat_with_metrics(context, question)
     final_answer, used = substitute_citations(raw_answer, results)
+    print(format_metrics(llm_metrics))
 
     print("\nОТВЕТ:\n")
     print(final_answer)

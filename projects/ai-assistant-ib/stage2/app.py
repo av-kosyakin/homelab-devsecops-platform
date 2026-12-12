@@ -371,6 +371,13 @@ def render_answer_with_inline_warnings(
             )
 
 
+def render_perf(llm_metrics, duration_ms):
+    """Показатели генерации под ответом — только администратору (п. 7.5.9)."""
+    if current_role != "admin" or not llm_metrics:
+        return
+    st.caption(q.format_metrics(llm_metrics) + (f"; запрос целиком {duration_ms / 1000:.0f} с" if duration_ms else ""))
+
+
 def render_sources(sources, used, suspicious):
     with st.expander(f"📎 Источники ({len(sources)})"):
         for i, s in enumerate(sources, start=1):
@@ -397,6 +404,7 @@ for msg in st.session_state.messages:
                 msg.get("coverage_warning", ""),
             )
             render_sources(msg["sources"], msg["used"], msg["suspicious"])
+            render_perf(msg.get("llm"), msg.get("duration_ms"))
         else:
             st.markdown(msg["content"])
 
@@ -492,7 +500,7 @@ if question:
                 else:
                     context = q.build_context(results)
                     try:
-                        raw_answer = q.call_chat(context, question_for_model)
+                        raw_answer, llm_metrics = q.call_chat_with_metrics(context, question_for_model)
                     except Exception as e:
                         error_text = f"Ошибка при обращении к модели {q.CHAT_MODEL} через Ollama: {e}"
                         st.error(error_text)
@@ -533,8 +541,12 @@ if question:
                         document_mismatches, coverage_warning,
                     )
                     render_sources(sources, used, suspicious)
+                    duration_ms = int((time.time() - t_start) * 1000)
+                    render_perf(llm_metrics, duration_ms)
 
                     st.session_state.messages.append({
+                        "llm": llm_metrics,
+                        "duration_ms": duration_ms,
                         "role": "assistant",
                         "content": final_answer,
                         "sources": sources,
@@ -545,13 +557,19 @@ if question:
                         "document_mismatches": document_mismatches,
                         "coverage_warning": coverage_warning,
                     })
-                    duration_ms = int((time.time() - t_start) * 1000)
                     quota.log_event(
                         "query_completed", username, results_count=len(results),
                         coverage_warning=bool(coverage_warning),
                         document_mismatches=len(document_mismatches),
-                        duration_ms=duration_ms,
+                        duration_ms=duration_ms, llm=llm_metrics,
                     )
+                    # Показатели штатного функционирования (п. 7.5.9): выход за порог — событие безопасности.
+                    if duration_ms > q.PERF_TOTAL_THRESHOLD_MS:
+                        quota.log_event("performance_threshold_exceeded", username, duration_ms=duration_ms,
+                                        threshold_ms=q.PERF_TOTAL_THRESHOLD_MS)
+                    if llm_metrics.get("ctx_saturated"):
+                        quota.log_event("context_window_saturated", username,
+                                        prompt_tokens=llm_metrics["prompt_tokens"], num_ctx=llm_metrics["num_ctx"])
                     quota.log_interaction(
                         request_id, username, question, "completed", answer=final_answer,
                         sources=[s["citation"] for s in sources], cited=sorted(used),
@@ -560,7 +578,7 @@ if question:
                         warnings={"freeform": len(suspicious), "level": len(level_mismatches),
                                   "reused": len(reused_citations), "document": len(document_mismatches),
                                   "coverage": bool(coverage_warning)},
-                        duration_ms=duration_ms,
+                        duration_ms=duration_ms, llm=llm_metrics,
                     )
     finally:
         quota.release()
