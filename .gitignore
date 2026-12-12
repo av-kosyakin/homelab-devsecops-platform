@@ -40,3 +40,4 @@ __pycache__/
 projects/ai-assistant-ib/stage2/auth_store.json
 projects/ai-assistant-ib/stage2/security_events.log
 projects/ai-assistant-ib/stage2/*.session_token
+projects/ai-assistant-ib/stage2/quarantine_report.json

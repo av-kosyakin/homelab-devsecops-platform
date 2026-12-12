@@ -22,6 +22,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 from chunking import chunk_document, Chunk, APPENDIX_MARKER_RE, _cap_chunk_size
 from measure_tables import extract_measure_tables, build_chunk_dicts_from_table
 import integrity
+import content_filter as cf
 
 DOCS_DIR = pathlib.Path(__file__).parent / "docs"
 QDRANT_PATH = str(pathlib.Path(__file__).parent / "qdrant_data")
@@ -154,6 +155,9 @@ def main() -> int:
     parser.add_argument("--confirm-changes", action="store_true",
                          help="Подтвердить обновление манифеста целостности для документов, "
                               "чей хеш изменился с прошлой индексации (см. integrity.py)")
+    parser.add_argument("--allow-flagged", action="store_true",
+                        help="Индексировать и фрагменты, отмеченные фильтром внедрённых "
+                             "инструкций (только после ручной проверки quarantine_report.json)")
     args = parser.parse_args()
 
     if not DOCS_DIR.exists() or not any(DOCS_DIR.rglob("*.pdf")):
@@ -172,6 +176,8 @@ def main() -> int:
     all_points = []
     point_id = 0
     chunk_stats = {}
+    quarantine = []
+    scanned_chunks = 0
 
     for pdf_path in pdf_files:
         print(f"\n--- {pdf_path.relative_to(DOCS_DIR)} ---")
@@ -224,6 +230,19 @@ def main() -> int:
         else:
             chunks = chunk_document(text, doc_title, rel_path)
 
+        # ---------- Фильтр внедрённых инструкций (п. 7.5.3, угроза № 2а) ----------
+        kept = []
+        for chunk in chunks:
+            scanned_chunks += 1
+            verdict = cf.scan_chunk(chunk.text)
+            if verdict.blocked:
+                quarantine.append(cf.quarantine_entry(rel_path, chunk.label, chunk.citation(), verdict))
+                print(f"  🚫 КАРАНТИН: {chunk.label} — {verdict.summary()}")
+                if not args.allow_flagged:
+                    continue
+            kept.append(chunk)
+        chunks = kept
+
         chunk_stats[rel_path] = (len(chunks), chunks[0].label if chunks else "-")
         if integrity_status in ("new", "unchanged") or args.confirm_changes:
             integrity.record_document(pdf_path, rel_path, len(chunks))
@@ -271,6 +290,15 @@ def main() -> int:
     print("\nРазметка по файлам (кол-во чанков / метка первого чанка):")
     for name, (count, first_label) in chunk_stats.items():
         print(f"  {name}: {count} / {first_label}")
+
+    cf.save_quarantine_report(quarantine, source="ingest", scanned=scanned_chunks,
+                              allowed=args.allow_flagged)
+    if quarantine:
+        state = "ПРОИНДЕКСИРОВАНЫ (--allow-flagged)" if args.allow_flagged else "НЕ проиндексированы"
+        print(f"\n🚫 Фрагментов с признаками внедрённых инструкций: {len(quarantine)} — {state}. "
+              f"Подробности: {cf.QUARANTINE_REPORT_PATH.name}")
+    else:
+        print(f"\n🛡️ Фильтр внедрённых инструкций: {scanned_chunks} фрагментов, подозрительных нет.")
     return 0
 
 

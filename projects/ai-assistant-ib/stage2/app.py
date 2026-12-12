@@ -39,6 +39,7 @@ import query as q  # noqa: E402  (путь должен быть добавле�
 import integrity  # noqa: E402
 import quota  # noqa: E402
 import auth  # noqa: E402
+import content_filter as cf  # noqa: E402
 
 ASSISTANT_AVATAR = "🛡️"
 USER_AVATAR = "🧑‍💻"
@@ -201,6 +202,17 @@ with st.sidebar:
         st.caption("🟢 свободно")
     st.caption(f"Лимит: {quota.RATE_LIMIT_MAX} запросов / {quota.RATE_WINDOW_SECONDS // 60} мин. на пользователя")
 
+    st.markdown("**Фильтрация**")
+    st.caption(f"🛡️ проверяются вопрос, найденные фрагменты и ответ ({len(cf.RULES)} сигнатур)")
+    _qs = cf.load_quarantine_summary()
+    if _qs is None:
+        st.caption("⚪ проверка базы не выполнялась — `python3 scan_corpus.py`")
+    elif _qs["quarantined"]:
+        st.caption(f"🚫 в базе {_qs['quarantined']} подозрительных фрагм. из {_qs['scanned']} "
+                   f"(проверка {_qs['generated_at']}) — в ответы не попадают")
+    else:
+        st.caption(f"✅ база чиста: {_qs['scanned']} фрагм. (проверка {_qs['generated_at']})")
+
     st.divider()
     st.markdown("**Примеры вопросов**")
     for i, eq in enumerate(EXAMPLE_QUESTIONS):
@@ -342,6 +354,19 @@ if question:
         st.session_state.messages.append({"role": "assistant", "content": msg})
         st.stop()
 
+    # ---------- Фильтрация входных данных (п. 7.5.3, угроза № 7) ----------
+    input_verdict = cf.check_input(question)
+    if input_verdict.blocked:
+        quota.log_event("input_blocked", username, question=question, rules=input_verdict.rule_ids())
+        msg = cf.input_block_message(input_verdict)
+        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+            st.error(msg)
+        st.session_state.messages.append({"role": "assistant", "content": msg})
+        st.stop()
+    if input_verdict.flagged:
+        quota.log_event("input_flagged", username, question=question, rules=input_verdict.rule_ids())
+    question_for_model = input_verdict.text  # без невидимых символов
+
     if not quota.try_acquire(username):
         holder = quota.current_holder()
         quota.log_event("query_blocked_busy", username, question=question, holder=holder.get("user"))
@@ -356,13 +381,27 @@ if question:
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             with st.spinner("Ищу в базе знаний и формирую ответ…"):
                 try:
-                    results = q.retrieve(client, question)
+                    results = q.retrieve(client, question_for_model)
                 except Exception as e:
                     error_text = f"Ошибка при обращении к Ollama/Qdrant на этапе поиска: {e}"
                     st.error(error_text)
                     st.session_state.messages.append({"role": "assistant", "content": error_text})
                     quota.log_event("query_failed", username, stage="retrieve", error=str(e))
                     st.stop()
+
+                # ---------- Проверка найденных фрагментов (п. 7.5.3, угроза № 2а) ----------
+                results, dropped = cf.screen_results(results)
+                if dropped:
+                    quota.log_event(
+                        "retrieval_chunks_filtered", username, count=len(dropped),
+                        chunks=[{"citation": r.payload.get("citation"), "rules": v.rule_ids()}
+                                for r, v in dropped],
+                    )
+                    st.warning(
+                        f"🛡️ {len(dropped)} найденн. фрагмент(ов) исключено из ответа: в тексте "
+                        "обнаружены признаки внедрённых инструкций. Администратору: "
+                        "`python3 scan_corpus.py`."
+                    )
 
                 if not results:
                     answer_text = "Ничего не найдено в индексе по этому вопросу."
@@ -372,13 +411,27 @@ if question:
                 else:
                     context = q.build_context(results)
                     try:
-                        raw_answer = q.call_chat(context, question)
+                        raw_answer = q.call_chat(context, question_for_model)
                     except Exception as e:
                         error_text = f"Ошибка при обращении к модели {q.CHAT_MODEL} через Ollama: {e}"
                         st.error(error_text)
                         st.session_state.messages.append({"role": "assistant", "content": error_text})
                         quota.log_event("query_failed", username, stage="call_chat", error=str(e))
                         st.stop()
+
+                    # ---------- Фильтрация выходных данных (п. 7.5.3) ----------
+                    output_verdict = cf.check_output(raw_answer, q.SYSTEM_PROMPT)
+                    if output_verdict.flagged:
+                        quota.log_event(
+                            "output_blocked" if output_verdict.blocked else "output_sanitized",
+                            username, rules=output_verdict.rule_ids(),
+                        )
+                    if output_verdict.blocked:
+                        st.error(cf.OUTPUT_BLOCK_MESSAGE)
+                        st.session_state.messages.append(
+                            {"role": "assistant", "content": cf.OUTPUT_BLOCK_MESSAGE})
+                        st.stop()
+                    raw_answer = output_verdict.text
 
                     final_answer, used = q.substitute_citations(raw_answer, results)
                     suspicious = q.find_freeform_references(final_answer)
