@@ -39,6 +39,7 @@ def main() -> int:
         return 1
     params = local.get_collection(kb_store.COLLECTION).config.params.vectors
     server = kb_store.get_client()
+    kb_store.require_server(server)
     if server.collection_exists(kb_store.COLLECTION):
         if not args.replace:
             print("На сервере коллекция уже есть. Повторный перенос — с флагом --replace.")

@@ -80,10 +80,10 @@ def get_client():
 
 
 def collection_ready(client) -> bool:
-    try:
-        return client.collection_exists(q.COLLECTION)
-    except Exception:
-        return False
+    # Ошибку соединения не глотаем: недоступный сервер Qdrant не должен
+    # выглядеть как «коллекция не найдена» (это подтолкнуло бы к ненужной
+    # переиндексации) — её обрабатывает блок ниже.
+    return client.collection_exists(q.COLLECTION)
 
 
 @st.cache_resource(show_spinner=False)
@@ -135,8 +135,9 @@ try:
 except Exception as e:
     st.error(
         f"Не удалось подключиться к базе знаний (сервер Qdrant {kb_store.QDRANT_URL}): {e}\n\n"
-        "Запустите сервер: `docker compose -f qdrant/docker-compose.yml up -d` "
-        "(в каталоге stage2) и обновите страницу."
+        "Проверьте, что запущен Docker Desktop, затем запустите сервер: "
+        "`docker compose -f qdrant/docker-compose.yml up -d` (в каталоге stage2) "
+        "и обновите страницу."
     )
     st.stop()
 
@@ -221,7 +222,7 @@ if "messages" not in st.session_state:
 with st.sidebar:
     st.markdown("### 🛡️ ИИ-помощник по ИБ")
     st.caption(f"Вход: `{current_user}` ({current_role})")
-    if st.button("Выйти", use_container_width=True):
+    if st.button("Выйти", width="stretch"):
         auth.logout(explicit=True)
         st.rerun()
     st.caption("Локальный RAG-ассистент · работает полностью офлайн, без выхода в интернет")
@@ -280,12 +281,12 @@ with st.sidebar:
     st.divider()
     st.markdown("**Примеры вопросов**")
     for i, eq in enumerate(EXAMPLE_QUESTIONS):
-        if st.button(eq, key=f"example_{i}", use_container_width=True):
+        if st.button(eq, key=f"example_{i}", width="stretch"):
             st.session_state.trigger_question = eq
             st.rerun()
 
     st.divider()
-    if st.button("🗑️ Очистить историю", use_container_width=True):
+    if st.button("🗑️ Очистить историю", width="stretch"):
         st.session_state.messages = []
         st.rerun()
 

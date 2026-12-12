@@ -29,7 +29,7 @@ def _table(records: list, columns: list) -> None:
         extra = {k: v for k, v in r.items() if k not in columns}
         row["подробности"] = json.dumps(extra, ensure_ascii=False) if extra else ""
         rows.append(row)
-    st.dataframe(rows, use_container_width=True, hide_index=True)
+    st.dataframe(rows, width="stretch", hide_index=True)
 
 
 def render(current_user: str, system_prompt: str, models: list) -> None:

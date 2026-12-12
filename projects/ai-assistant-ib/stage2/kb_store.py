@@ -49,11 +49,28 @@ def api_key() -> Optional[str]:
 
 
 def get_client():
+    import warnings
     from qdrant_client import QdrantClient
     key = api_key()
     if not key:
         raise RuntimeError("не найден API-ключ Qdrant (.env.qdrant) — выполните python3 setup_qdrant_key.py")
-    return QdrantClient(url=QDRANT_URL, api_key=key, timeout=60)
+    with warnings.catch_warnings():
+        # Ключ передаётся по HTTP осознанно: сервер слушает только 127.0.0.1,
+        # трафик не покидает компьютер. При выносе Qdrant на отдельный хост —
+        # только HTTPS (п. 7.5.11).
+        warnings.filterwarnings("ignore", message="Api key is used with an insecure connection")
+        return QdrantClient(url=QDRANT_URL, api_key=key, timeout=60)
+
+
+def require_server(client) -> None:
+    """Для консольных команд: понятное сообщение вместо трассировки."""
+    try:
+        client.get_collections()
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(
+            f"🚫 Сервер Qdrant недоступен ({QDRANT_URL}): {exc}\n"
+            "Проверьте, что запущен Docker Desktop, и выполните в каталоге stage2:\n"
+            "  docker compose -f qdrant/docker-compose.yml up -d")
 
 
 # ---------- Отпечаток индекса ----------

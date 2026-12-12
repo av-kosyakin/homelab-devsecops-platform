@@ -54,6 +54,7 @@ def main() -> int:
     args = ap.parse_args()
     who = getpass.getuser()
     client = kb_store.get_client()
+    kb_store.require_server(client)
 
     if args.cmd == "create":
         name = create(client, args.reason, who)
