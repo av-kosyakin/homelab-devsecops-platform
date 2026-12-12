@@ -15,6 +15,7 @@ Qdrant (qdrant_data, формат pickle) на сервер Qdrant без пер
 import argparse
 import getpass
 import json
+import math
 import pathlib
 import sys
 
@@ -26,6 +27,15 @@ import quota
 
 LOCAL_PATH = pathlib.Path(__file__).parent / "qdrant_data"
 TOLERANCE = 1e-4
+
+
+def _normalized(vec):
+    # Локальный режим хранит векторы bge-m3 как есть (норма ≈ 25.7), а сервер
+    # Qdrant при метрике Cosine нормализует их при записи. Косинусная близость
+    # и порядок результатов поиска от этого не меняются, поэтому сверяем с
+    # нормализованным исходным вектором (найдено при первом переносе 12.12.2026).
+    n = math.sqrt(sum(x * x for x in vec)) or 1.0
+    return [x / n for x in vec]
 
 
 def main() -> int:
@@ -71,7 +81,8 @@ def main() -> int:
             continue
         if json.dumps(s.payload, sort_keys=True, ensure_ascii=False) != json.dumps(p.payload, sort_keys=True, ensure_ascii=False):
             problems.append(f"{p.id}: полезная нагрузка отличается")
-        diff = max(abs(a - b) for a, b in zip(s.vector, p.vector)) if len(s.vector) == len(p.vector) else 1.0
+        expected_vec = _normalized(s.vector) if str(params.distance).lower().endswith("cosine") else s.vector
+        diff = max(abs(a - b) for a, b in zip(expected_vec, p.vector)) if len(s.vector) == len(p.vector) else 1.0
         if diff > TOLERANCE:
             problems.append(f"{p.id}: вектор отличается (max {diff:.2e})")
     if seen != len(src):
