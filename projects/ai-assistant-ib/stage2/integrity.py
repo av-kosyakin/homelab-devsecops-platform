@@ -47,7 +47,15 @@ def ollama_tags() -> dict:
     resp = requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
     resp.raise_for_status()
     data = resp.json()
-    return {m["name"]: m.get("digest", "") for m in data.get("models", [])}
+    tags = {}
+    for m in data.get("models", []):
+        tags[m["name"]] = m.get("digest", "")
+        # Ollama хранит модель без явного тега как «имя:latest» (bge-m3 →
+        # bge-m3:latest), а в коде она указана без тега — сопоставляем оба
+        # написания, иначе модель считается незагруженной/незарегистрированной.
+        if m["name"].endswith(":latest"):
+            tags.setdefault(m["name"][: -len(":latest")], m.get("digest", ""))
+    return tags
 
 
 def load_registry() -> dict:
