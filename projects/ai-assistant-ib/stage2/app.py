@@ -25,6 +25,7 @@ call_chat/substitute_citations/find_freeform_references, что и термин�
 
 import pathlib
 import sys
+import time
 
 import requests
 import streamlit as st
@@ -40,6 +41,7 @@ import integrity  # noqa: E402
 import quota  # noqa: E402
 import auth  # noqa: E402
 import content_filter as cf  # noqa: E402
+import admin_panel  # noqa: E402
 
 ASSISTANT_AVATAR = "🛡️"
 USER_AVATAR = "🧑‍💻"
@@ -57,6 +59,17 @@ st.set_page_config(page_title="ИИ-помощник по документам �
 # ничего из основного интерфейса не отрисовывается и ни одного
 # обращения к Ollama/Qdrant не происходит.
 current_user = auth.render_login_gate()
+current_role = auth.get_role(current_user)  # роль читается заново на каждом прогоне
+quota.set_request_context(None)
+
+
+@st.cache_resource(show_spinner=False)
+def _purge_interaction_log_once():
+    """Удаление записей полного журнала старше срока хранения — раз за запуск процесса."""
+    return quota.purge_interactions()
+
+
+_purge_interaction_log_once()
 
 
 @st.cache_resource(show_spinner=False)
@@ -158,13 +171,36 @@ if not integrity_result["ok"]:
     quota.log_event("integrity_check_failed", current_user, details=problems)
     st.stop()
 
+# ---------- Контроль целостности конфигурации и системных инструкций (пп. 7.5.6, 7.1.6) ----------
+# Сверка с эталоном register_config.py при каждом прогоне, но не чаще раза
+# в CONFIG_CHECK_INTERVAL секунд на процесс (нарушение не кешируется).
+config_result = integrity.check_config_periodic(q.SYSTEM_PROMPT)
+if not config_result["ok"]:
+    if config_result["status"] == "not_registered":
+        detail = "эталон конфигурации не зарегистрирован"
+    else:
+        detail = "изменены: " + ", ".join(config_result["changed"])
+    if not st.session_state.get("_config_fail_logged"):
+        quota.log_event("config_integrity_failed", current_user, details=detail)
+        st.session_state["_config_fail_logged"] = True
+    st.error(
+        f"🚫 Контроль целостности конфигурации не пройден: {detail}.\n\n"
+        "Системные инструкции модели и файлы, определяющие меры защиты, "
+        "отличаются от зарегистрированного эталона (пп. 7.5.6, 7.1.6 "
+        "СТО–СМИБ–15). Работа остановлена.\n\n"
+        "Если изменение осознанное — администратор фиксирует его командой "
+        "`python3 register_config.py --reason \"причина изменения\"`."
+    )
+    st.stop()
+st.session_state.pop("_config_fail_logged", None)
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
 # ---------- Сайдбар: статус, состав базы, быстрые вопросы ----------
 with st.sidebar:
     st.markdown("### 🛡️ ИИ-помощник по ИБ")
-    st.caption(f"Вход: `{current_user}` ({st.session_state.get('role', 'analyst')})")
+    st.caption(f"Вход: `{current_user}` ({current_role})")
     if st.button("Выйти", use_container_width=True):
         auth.logout(explicit=True)
         st.rerun()
@@ -193,6 +229,8 @@ with st.sidebar:
     for d in integrity_result["details"]:
         st.caption(f"{_icons.get(d['status'], '⚪')} `{d['model']}` — {d['status']}")
     st.caption(f"Проверено при запуске сессии: {integrity_result['checked_at']}")
+    st.caption(f"✅ конфигурация и системные инструкции — verified "
+               f"(эталон {config_result['registered_at']}, проверка {config_result['checked_at']})")
 
     st.markdown("**Квотирование**")
     _holder = quota.current_holder()
@@ -213,6 +251,10 @@ with st.sidebar:
     else:
         st.caption(f"✅ база чиста: {_qs['scanned']} фрагм. (проверка {_qs['generated_at']})")
 
+    if current_role == "admin":
+        st.markdown("**Администрирование**")
+        st.toggle("Панель администратора", key="admin_view")
+
     st.divider()
     st.markdown("**Примеры вопросов**")
     for i, eq in enumerate(EXAMPLE_QUESTIONS):
@@ -230,6 +272,11 @@ with st.sidebar:
         "индексированным документам; при отсутствии ответа модель обязана "
         "сообщить об этом явно."
     )
+
+# ---------- Панель администратора (только роль admin) ----------
+if current_role == "admin" and st.session_state.get("admin_view"):
+    admin_panel.render(current_user, q.SYSTEM_PROMPT, [q.CHAT_MODEL, q.EMBED_MODEL])
+    st.stop()
 
 # ---------- Основная область: заголовок и история чата ----------
 st.title("🛡️ ИИ-помощник по документам ИБ")
@@ -340,11 +387,15 @@ if question:
         st.markdown(question)
 
     username = current_user
+    request_id = quota.new_request_id()
+    quota.set_request_context(request_id)
+    t_start = time.time()
 
     # ---------- Квотирование и регистрация событий (пп. 7.5.4, 7.5.5) ----------
     allowed_rate, rate_count = quota.check_rate_limit(username)
     if not allowed_rate:
         quota.log_event("query_blocked_rate_limit", username, question=question, window_count=rate_count)
+        quota.log_interaction(request_id, username, question, "rate_limited")
         msg = (
             f"🚫 Превышен лимит запросов ({quota.RATE_LIMIT_MAX} за "
             f"{quota.RATE_WINDOW_SECONDS // 60} мин.). Подождите и повторите."
@@ -358,6 +409,7 @@ if question:
     input_verdict = cf.check_input(question)
     if input_verdict.blocked:
         quota.log_event("input_blocked", username, question=question, rules=input_verdict.rule_ids())
+        quota.log_interaction(request_id, username, question, "input_blocked", rules=input_verdict.rule_ids())
         msg = cf.input_block_message(input_verdict)
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             st.error(msg)
@@ -370,6 +422,7 @@ if question:
     if not quota.try_acquire(username):
         holder = quota.current_holder()
         quota.log_event("query_blocked_busy", username, question=question, holder=holder.get("user"))
+        quota.log_interaction(request_id, username, question, "busy")
         msg = "🚫 Система сейчас обрабатывает другой запрос. Подождите завершения и повторите."
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             st.warning(msg)
@@ -386,7 +439,9 @@ if question:
                     error_text = f"Ошибка при обращении к Ollama/Qdrant на этапе поиска: {e}"
                     st.error(error_text)
                     st.session_state.messages.append({"role": "assistant", "content": error_text})
-                    quota.log_event("query_failed", username, stage="retrieve", error=str(e))
+                    quota.log_event("query_failed", username, stage="retrieve", error=str(e),
+                                    duration_ms=int((time.time() - t_start) * 1000))
+                    quota.log_interaction(request_id, username, question, "failed", error=str(e))
                     st.stop()
 
                 # ---------- Проверка найденных фрагментов (п. 7.5.3, угроза № 2а) ----------
@@ -407,7 +462,10 @@ if question:
                     answer_text = "Ничего не найдено в индексе по этому вопросу."
                     st.markdown(answer_text)
                     st.session_state.messages.append({"role": "assistant", "content": answer_text})
-                    quota.log_event("query_completed", username, results_count=0)
+                    quota.log_event("query_completed", username, results_count=0,
+                                    duration_ms=int((time.time() - t_start) * 1000))
+                    quota.log_interaction(request_id, username, question, "completed", answer=answer_text,
+                                          duration_ms=int((time.time() - t_start) * 1000))
                 else:
                     context = q.build_context(results)
                     try:
@@ -416,7 +474,9 @@ if question:
                         error_text = f"Ошибка при обращении к модели {q.CHAT_MODEL} через Ollama: {e}"
                         st.error(error_text)
                         st.session_state.messages.append({"role": "assistant", "content": error_text})
-                        quota.log_event("query_failed", username, stage="call_chat", error=str(e))
+                        quota.log_event("query_failed", username, stage="call_chat", error=str(e),
+                                        duration_ms=int((time.time() - t_start) * 1000))
+                        quota.log_interaction(request_id, username, question, "failed", error=str(e))
                         st.stop()
 
                     # ---------- Фильтрация выходных данных (п. 7.5.3) ----------
@@ -427,6 +487,10 @@ if question:
                             username, rules=output_verdict.rule_ids(),
                         )
                     if output_verdict.blocked:
+                        # Заблокированный ответ сохраняется целиком — это свидетельство для разбора инцидента.
+                        quota.log_interaction(request_id, username, question, "output_blocked",
+                                              answer=raw_answer, rules=output_verdict.rule_ids(),
+                                              duration_ms=int((time.time() - t_start) * 1000))
                         st.error(cf.OUTPUT_BLOCK_MESSAGE)
                         st.session_state.messages.append(
                             {"role": "assistant", "content": cf.OUTPUT_BLOCK_MESSAGE})
@@ -458,10 +522,23 @@ if question:
                         "document_mismatches": document_mismatches,
                         "coverage_warning": coverage_warning,
                     })
+                    duration_ms = int((time.time() - t_start) * 1000)
                     quota.log_event(
                         "query_completed", username, results_count=len(results),
                         coverage_warning=bool(coverage_warning),
                         document_mismatches=len(document_mismatches),
+                        duration_ms=duration_ms,
+                    )
+                    quota.log_interaction(
+                        request_id, username, question, "completed", answer=final_answer,
+                        sources=[s["citation"] for s in sources], cited=sorted(used),
+                        input_flags=input_verdict.rule_ids(),
+                        output_flags=output_verdict.rule_ids(),
+                        warnings={"freeform": len(suspicious), "level": len(level_mismatches),
+                                  "reused": len(reused_citations), "document": len(document_mismatches),
+                                  "coverage": bool(coverage_warning)},
+                        duration_ms=duration_ms,
                     )
     finally:
         quota.release()
+        quota.set_request_context(None)

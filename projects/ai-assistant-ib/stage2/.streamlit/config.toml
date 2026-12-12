@@ -11,3 +11,9 @@ gatherUsageStats = false
 
 [client]
 toolbarMode = "minimal"
+
+[server]
+# п. 7.5.2 СТО-СМИБ-15: интерфейс доступен только с этого компьютера.
+# Для публикации в сети — обратный прокси с HTTPS, а не смена адреса.
+address = "127.0.0.1"
+enableXsrfProtection = true

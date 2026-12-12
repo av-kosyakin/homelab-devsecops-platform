@@ -107,12 +107,24 @@ def _fingerprint(text: str) -> dict:
     }
 
 
+_request_ctx = threading.local()
+
+
+def set_request_context(request_id: Optional[str]) -> None:
+    """Идентификатор текущего запроса для всех событий этого потока
+    (Streamlit выполняет каждую сессию в своём потоке)."""
+    _request_ctx.request_id = request_id
+
+
 def log_event(event_type: str, username: str, question: Optional[str] = None, **extra) -> None:
     record = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "event": event_type,
         "user": username,
     }
+    rid = getattr(_request_ctx, "request_id", None)
+    if rid:
+        record["request_id"] = rid
     if question is not None:
         record["query"] = _fingerprint(question)
     record.update(extra)
@@ -120,3 +132,89 @@ def log_event(event_type: str, username: str, question: Optional[str] = None, **
     with _log_lock:
         with open(EVENTS_LOG_PATH, "a", encoding="utf-8") as f:
             f.write(line + "\n")
+
+
+# ---------- Идентификатор запроса и полный журнал взаимодействий (п. 7.5.5) ----------
+#
+# Общий журнал security_events.log по-прежнему хранит только отпечаток
+# вопроса. Полный текст запросов и ответов (его требует перечень п. 7.5.5)
+# пишется в отдельный файл interaction_log.jsonl: права 600 (только
+# владелец процесса), срок хранения INTERACTION_RETENTION_DAYS, просмотр
+# в интерфейсе — только роли admin, и сам просмотр регистрируется.
+# При интеграции с контуром мониторинга файл будет содержать ИОД и должен
+# защищаться как ИОД (п. 7.5.5, абзац третий).
+
+import os
+import uuid
+
+INTERACTIONS_LOG_PATH = pathlib.Path(__file__).parent / "interaction_log.jsonl"
+INTERACTION_RETENTION_DAYS = 90
+
+
+def new_request_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _ensure_private(path: pathlib.Path) -> None:
+    if not path.exists():
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def log_interaction(request_id: str, username: str, question: str, status: str,
+                    answer: Optional[str] = None, **extra) -> None:
+    record = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "request_id": request_id,
+        "user": username,
+        "type": "text",
+        "status": status,
+        "question": question,
+    }
+    if answer is not None:
+        record["answer"] = answer
+    record.update(extra)
+    with _log_lock:
+        _ensure_private(INTERACTIONS_LOG_PATH)
+        with open(INTERACTIONS_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def purge_interactions(retention_days: int = INTERACTION_RETENTION_DAYS) -> int:
+    """Удаляет записи старше срока хранения. Возвращает число удалённых."""
+    if not INTERACTIONS_LOG_PATH.exists():
+        return 0
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - retention_days * 86400))
+    with _log_lock:
+        lines = INTERACTIONS_LOG_PATH.read_text(encoding="utf-8").splitlines()
+        keep = []
+        for l in lines:
+            try:
+                if l.strip() and json.loads(l).get("ts", "") >= cutoff:
+                    keep.append(l)
+            except ValueError:
+                keep.append(l)  # повреждённую строку не удаляем молча — её увидит администратор
+        removed = len(lines) - len(keep)
+        if removed:
+            tmp = INTERACTIONS_LOG_PATH.with_suffix(".tmp")
+            _ensure_private(tmp)
+            tmp.write_text("".join(l + "\n" for l in keep), encoding="utf-8")
+            tmp.replace(INTERACTIONS_LOG_PATH)
+    return removed
+
+
+def read_jsonl_tail(path: pathlib.Path, limit: int = 200) -> list:
+    if not path.exists():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()[-limit:]
+    out = []
+    for l in reversed(lines):
+        try:
+            out.append(json.loads(l))
+        except ValueError:
+            continue
+    return out

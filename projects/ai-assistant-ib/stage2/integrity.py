@@ -197,3 +197,90 @@ def check_corpus(docs_dir: pathlib.Path) -> dict:
         "unindexed": unindexed,
         "registered_count": len(manifest),
     }
+
+
+# ---------- Целостность конфигурации и системных инструкций (пп. 7.5.6, 7.1.6) ----------
+#
+# Контролируемая «конфигурация системы ИИ» — это системные инструкции модели
+# (SYSTEM_PROMPT) и файлы, определяющие поведение и меры защиты: код
+# приложения, фильтр, квотирование, авторизация, сам модуль контроля
+# целостности, настройки Streamlit и перечень зависимостей. Эталон
+# фиксируется только осознанно, командой register_config.py с указанием
+# причины изменения (запись об изменении — в журнал событий и в историю
+# реестра); приложение сверяет текущее состояние с эталоном при запуске
+# сессии и периодически перед запросами.
+
+BASE_DIR = pathlib.Path(__file__).parent
+PROTECTED_FILES = [
+    "app.py", "query.py", "content_filter.py", "quota.py", "auth.py",
+    "integrity.py", "chunking.py", "measure_tables.py", "ingest.py",
+    "manage_users.py", "register_models.py", "register_config.py",
+    "scan_corpus.py", "admin_panel.py", ".streamlit/config.toml", "requirements.txt",
+]
+CONFIG_CHECK_INTERVAL = 300  # секунд между периодическими проверками
+
+_config_cache: dict = {"t": 0.0, "result": None}
+
+
+def _sha256_text(text: str) -> str:
+    return "sha256:" + hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def current_config(system_prompt: str) -> dict:
+    files = {}
+    for rel in PROTECTED_FILES:
+        p = BASE_DIR / rel
+        files[rel] = hash_file(p) if p.exists() else "missing"
+    return {"system_prompt": _sha256_text(system_prompt), "files": files}
+
+
+def register_config(system_prompt: str, reason: str, by: str) -> dict:
+    """Фиксирует текущее состояние как эталон. Возвращает список изменений
+    относительно прежнего эталона (для журнала)."""
+    registry = load_registry()
+    old = registry.get("config") or {}
+    new = current_config(system_prompt)
+    changed = []
+    if old:
+        if old.get("system_prompt") != new["system_prompt"]:
+            changed.append("SYSTEM_PROMPT")
+        old_files = old.get("files", {})
+        changed += [f for f in sorted(set(old_files) | set(new["files"]))
+                    if old_files.get(f) != new["files"].get(f)]
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    registry["config"] = dict(new, registered_at=stamp, registered_by=by, reason=reason)
+    registry.setdefault("config_history", []).append(
+        {"registered_at": stamp, "registered_by": by, "reason": reason, "changed": changed or ["первичная регистрация"]})
+    save_registry(registry)
+    _config_cache["t"] = 0.0  # следующая проверка — сразу по новому эталону
+    return {"changed": changed, "first": not old}
+
+
+def check_config(system_prompt: str) -> dict:
+    """{"ok", "status": verified | not_registered | mismatch, "changed": [...], "checked_at"}"""
+    expected = load_registry().get("config")
+    checked_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    if not expected:
+        return {"ok": False, "status": "not_registered", "changed": [], "checked_at": checked_at}
+    cur = current_config(system_prompt)
+    changed = []
+    if cur["system_prompt"] != expected.get("system_prompt"):
+        changed.append("SYSTEM_PROMPT")
+    exp_files = expected.get("files", {})
+    changed += [f for f in sorted(set(exp_files) | set(cur["files"]))
+                if exp_files.get(f) != cur["files"].get(f)]
+    return {"ok": not changed, "status": "verified" if not changed else "mismatch",
+            "changed": changed, "checked_at": checked_at,
+            "registered_at": expected.get("registered_at", ""), "reason": expected.get("reason", "")}
+
+
+def check_config_periodic(system_prompt: str, max_age: int = CONFIG_CHECK_INTERVAL) -> dict:
+    """Та же проверка, но не чаще раза в max_age секунд на процесс
+    (результат общий для всех сессий; нарушение не кешируется)."""
+    now = time.time()
+    cached = _config_cache["result"]
+    if cached is not None and cached["ok"] and now - _config_cache["t"] < max_age:
+        return cached
+    result = check_config(system_prompt)
+    _config_cache.update(t=now, result=result)
+    return result
