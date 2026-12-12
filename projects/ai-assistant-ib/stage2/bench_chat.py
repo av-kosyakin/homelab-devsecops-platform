@@ -18,6 +18,7 @@ Streamlit на время замера лучше остановить: моде
 import argparse
 import sys
 import time
+import uuid
 
 import kb_store
 import query as q
@@ -54,8 +55,17 @@ def main() -> int:
             for ctx in ctxs:
                 label = f"think={t}, num_ctx={ctx}"
                 print(f"[{qi}/{len(questions)}] {label} …", flush=True)
+                # Ollama переиспользует уже прочитанный префикс запроса: без метки
+                # второй режим на том же контексте «читает» его за 0 с, и сравнение
+                # нечестное (так было в первом замере 12.12.2026). Уникальная метка
+                # в начале системных инструкций сбрасывает этот кеш.
+                original_prompt = q.SYSTEM_PROMPT
+                q.SYSTEM_PROMPT = f"[замер {uuid.uuid4().hex[:8]}]\n" + original_prompt
                 t0 = time.time()
-                answer, m = q.call_chat_with_metrics(context, question, think=THINK[t], num_ctx=ctx)
+                try:
+                    answer, m = q.call_chat_with_metrics(context, question, think=THINK[t], num_ctx=ctx)
+                finally:
+                    q.SYSTEM_PROMPT = original_prompt
                 wall = time.time() - t0
                 final, used = q.substitute_citations(answer, results)
                 freeform = q.find_freeform_references(final)
