@@ -121,7 +121,8 @@ def step_trivy(out: pathlib.Path) -> dict:
         res["qdrant_image"], res["qdrant_high"] = _trivy_count(img)
     if pathlib.Path(OLLAMA_BIN).exists():
         ob = out / "trivy_ollama_binary.json"
-        run([tv, "rootfs", "--quiet", "--format", "json", "--output", str(ob), OLLAMA_BIN])
+        run([tv, "rootfs", "--quiet", "--format", "json", "--output", str(ob),
+             str(pathlib.Path(OLLAMA_BIN).resolve().parent)])
         if ob.exists():
             res["ollama_binary"], res["ollama_high"] = _trivy_count(ob)
     d = run(["docker", "image", "inspect", QDRANT_IMAGE, "--format", "{{index .RepoDigests 0}}"])
@@ -144,8 +145,22 @@ def step_osv(out: pathlib.Path) -> dict:
         return {"status": "error", "ollama_version": ver, "note": f"OSV недоступен: {e}"}
     vulns = r.json().get("vulns", [])
     (out / "osv_ollama.json").write_text(json.dumps(r.json(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def fixed_in(v):
+        return [e["fixed"] for a in v.get("affected", []) for rg in a.get("ranges", [])
+                for e in rg.get("events", []) if "fixed" in e]
+
+    def cves(v):
+        return ",".join(a for a in v.get("aliases", []) if a.startswith("CVE")) or v["id"]
+    no_fix = [v for v in vulns if not fixed_in(v)]
+    # В базе Go для Ollama у части записей не указана исправленная версия —
+    # OSV тогда сопоставляет их с ЛЮБОЙ версией. Такие записи — не доказанная
+    # уязвимость текущей версии, а кандидаты на ручной разбор (NVD, БДУ, GitHub).
     return {"status": "ok", "ollama_version": ver, "vulns": len(vulns),
-            "details": [f"{x['id']}: {x.get('summary', '')[:120]}" for x in vulns]}
+            "without_fixed_version": len(no_fix),
+            "details": [f"{cves(x)} ({x['id']}): {x.get('summary', '')[:100]}"
+                        + ("" if fixed_in(x) else " — исправленная версия в OSV не указана, разобрать вручную")
+                        for x in vulns]}
 
 
 # ---------- 5. БДУ ФСТЭК ----------

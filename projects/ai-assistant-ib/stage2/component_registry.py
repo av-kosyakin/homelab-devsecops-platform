@@ -114,9 +114,10 @@ def main() -> int:
     digest = sh("docker", "image", "inspect", QDRANT_IMAGE, "--format", "{{index .RepoDigests 0}}")
     labels = sh("docker", "image", "inspect", QDRANT_IMAGE, "--format", "{{json .Config.Labels}}")
     try:
-        qlic = (json.loads(labels) or {}).get("org.opencontainers.image.licenses") or "уточнить"
+        qlic = (json.loads(labels) or {}).get("org.opencontainers.image.licenses")
     except ValueError:
-        qlic = "уточнить"
+        qlic = None
+    qlic = qlic or "Apache-2.0 (по репозиторию github.com/qdrant/qdrant; в метках образа не указана)"
     add("Qdrant", "векторное хранилище (база знаний RAG)", QDRANT_IMAGE.split(":")[1], "Docker Hub (qdrant/qdrant)",
         qlic, digest.split("@")[-1] if "@" in digest else "—", "REST API 127.0.0.1:6333, API-ключ")
 
