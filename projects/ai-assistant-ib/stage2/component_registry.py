@@ -87,11 +87,15 @@ def main() -> int:
     reg = integrity.load_registry()
     rows = []
 
+    # Заключения об оценке доверия (Ф–СТО–СМИБ–15.2) — номер/дата и вывод по каждому компоненту.
+    tc_path = BASE / "trust_conclusions.json"
+    trust = json.loads(tc_path.read_text(encoding="utf-8")) if tc_path.exists() else {}
+
     def add(name, kind, version, source, license_, hash_, interfaces, since=today):
         rows.append({"name": name, "type": kind, "version": version, "source": source, "license": license_,
                      "is": IS_NAME, "hash": hash_, "interfaces": interfaces,
-                     "trust_conclusion": "не оформлено (Ф–СТО–СМИБ–15.2)", "responsible": args.responsible,
-                     "included": since})
+                     "trust_conclusion": trust.get(name, "не оформлено (Ф–СТО–СМИБ–15.2)"),
+                     "responsible": args.responsible, "included": since})
 
     for name in (q.CHAT_MODEL, q.EMBED_MODEL):
         e = reg.get("models", {}).get(name, {})
