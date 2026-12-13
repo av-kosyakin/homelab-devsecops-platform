@@ -218,6 +218,7 @@ PROTECTED_FILES = [
     "scan_corpus.py", "admin_panel.py", "kb_store.py", "kb_register.py", "backup_kb.py",
     "migrate_to_server.py", "setup_qdrant_key.py", "qdrant/docker-compose.yml",
     ".streamlit/config.toml", "requirements.txt",
+    "admit_model.py", "modelfiles/qwen3-8b-official_q4_k_m.Modelfile",
 ]
 CONFIG_CHECK_INTERVAL = 300  # секунд между периодическими проверками
 

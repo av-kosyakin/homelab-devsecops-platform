@@ -30,7 +30,10 @@ QDRANT_PATH = "qdrant_data"
 COLLECTION = "ib_docs"
 OLLAMA_URL = "http://localhost:11434"
 EMBED_MODEL = "bge-m3"
-CHAT_MODEL = "qwen3:8b"
+# Модель допущена по п. 7.3.8: файл правообладателя Qwen/Qwen3-8B-GGUF
+# (Q4_K_M, sha256 d98cdcbd…), импорт из внутреннего хранилища — admit_model.py.
+# Прежняя сборка каталога Ollama «qwen3:8b» — квантование третьего лица.
+CHAT_MODEL = "qwen3-8b-official:q4_k_m"
 # Параметры генерации вынесены в константы: по ним меряется производительность
 # (п. 7.5.9) и подбирается режим. CHAT_THINK = None — поведение модели по
 # умолчанию (qwen3 перед ответом пишет скрытое рассуждение); False — без него.
