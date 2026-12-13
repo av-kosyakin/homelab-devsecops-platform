@@ -264,17 +264,18 @@ def call_chat(context: str, question: str) -> str:
     return call_chat_with_metrics(context, question)[0]
 
 
-def call_chat_with_metrics(context: str, question: str, think=None, num_ctx=None):
+def call_chat_with_metrics(context: str, question: str, think=None, num_ctx=None, model=None):
     """Ответ модели и показатели Ollama: сколько токенов прочитано и
     сгенерировано, сколько заняли загрузка модели, чтение контекста и
     генерация, объём скрытого рассуждения, заполненность окна контекста."""
     think = CHAT_THINK if think is None else think
     num_ctx = num_ctx or CHAT_NUM_CTX
+    model = model or CHAT_MODEL
     user_msg = f"Фрагменты документов:\n\n{context}\n\nВопрос: {question}"
     resp = requests.post(
         f"{OLLAMA_URL}/api/chat",
         json={
-            "model": CHAT_MODEL,
+            "model": model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user_msg},
@@ -306,7 +307,7 @@ def call_chat_with_metrics(context: str, question: str, think=None, num_ctx=None
     prompt_tokens = data.get("prompt_eval_count") or 0
     gen_tokens = data.get("eval_count") or 0
     metrics = {
-        "model": CHAT_MODEL, "num_ctx": num_ctx, "think": think,
+        "model": model, "num_ctx": num_ctx, "think": think,
         "prompt_tokens": prompt_tokens, "gen_tokens": gen_tokens,
         "thinking_chars": len(thinking), "answer_chars": len(content.strip()),
         "load_ms": ms("load_duration"), "prompt_ms": ms("prompt_eval_duration"),

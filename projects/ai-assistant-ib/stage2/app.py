@@ -566,7 +566,10 @@ if question:
                     # Показатели штатного функционирования (п. 7.5.9): выход за порог — событие безопасности.
                     if duration_ms > q.PERF_TOTAL_THRESHOLD_MS:
                         quota.log_event("performance_threshold_exceeded", username, duration_ms=duration_ms,
-                                        threshold_ms=q.PERF_TOTAL_THRESHOLD_MS)
+                                        threshold_ms=q.PERF_TOTAL_THRESHOLD_MS,
+                                        # п. 7.5.9 (ред. от 13.12.2026): до уточнения порогов —
+                                        # эксплуатационное событие для анализа, не событие ИБ
+                                        category="operational")
                     if llm_metrics.get("ctx_saturated"):
                         quota.log_event("context_window_saturated", username,
                                         prompt_tokens=llm_metrics["prompt_tokens"], num_ctx=llm_metrics["num_ctx"])

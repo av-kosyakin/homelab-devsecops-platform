@@ -24,7 +24,8 @@ from integrity import REGISTRY_PATH, load_registry, ollama_tags
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("models", nargs="*", default=["qwen3:8b", "bge-m3"],
+    import query as q  # модели берутся из настроек системы, а не из жёсткого списка
+    parser.add_argument("models", nargs="*", default=[q.CHAT_MODEL, q.EMBED_MODEL],
                          help="Имена моделей для регистрации (по умолчанию: qwen3:8b, bge-m3)")
     parser.add_argument("--force", action="store_true",
                          help="Перезаписать уже зарегистрированный digest (используйте осознанно)")
