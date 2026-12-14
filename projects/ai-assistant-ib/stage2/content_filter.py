@@ -51,6 +51,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Tuple
 
+import sensitive_data as sd  # ПДн, ИОД, секреты (п. 7.5.3; ЭД, раздел 2.2)
+
 MAX_QUESTION_CHARS = 2000
 QUARANTINE_REPORT_PATH = pathlib.Path(__file__).parent / "quarantine_report.json"
 
@@ -252,6 +254,7 @@ class Verdict:
     blocked: bool = False
     findings: List[Finding] = field(default_factory=list)
     text: str = ""          # очищенный текст (для входа/выхода)
+    redacted: str = ""      # текст для журнала: значения ПДн/ИОД/секретов скрыты
 
     @property
     def flagged(self) -> bool:
@@ -318,6 +321,12 @@ def check_input(question: str) -> Verdict:
         v.findings.append(Finding("mixed_script", "obfuscation", MEDIUM,
                                   "слова из смеси латиницы и кириллицы: " + ", ".join(mixed[:5])))
     v.findings.extend(_scan(question, "input"))
+    # ПДн, ИОД и секреты: в текущем контуре допускается только общедоступная
+    # информация (ЭД, раздел 2.2). В выдержку попадает вид данных, не значение.
+    hits = sd.find(question, "i")
+    for h in hits:
+        v.findings.append(Finding(f"{h.category}_{h.kind}", h.category, h.severity, h.label))
+    v.redacted = sd.redact(question, hits) if hits else question
     v.blocked = any(f.severity == HIGH for f in v.findings)
     # В модель уходит очищенный от невидимых символов текст.
     cleaned = unicodedata.normalize("NFKC", question)
@@ -335,8 +344,17 @@ def input_block_message(v: Verdict) -> str:
         "override": "вопрос похож на попытку отменить правила работы помощника",
         "prompt_leak": "вопрос похож на попытку получить внутренние инструкции помощника",
         "chat_markup": "в вопросе есть служебная разметка диалога модели",
+        "pdn": "в вопросе есть персональные данные",
+        "iod": "в вопросе есть сведения ограниченного доступа",
+        "secret": "в вопросе есть пароль, ключ или токен доступа",
     }
     text = "; ".join(reasons.get(c, c) for c in sorted(cats))
+    kinds = sorted({f.excerpt for f in v.findings if f.severity == HIGH and f.category in ("pdn", "iod", "secret")})
+    if kinds:
+        return ("🚫 Запрос не отправлен в модель: " + text + " (" + ", ".join(kinds) + "). "
+                "В текущем контуре помощник работает только с общедоступной информацией "
+                "(п. 7.5.3 СТО-СМИБ-15; ЭД, раздел 2.2). Уберите эти сведения и повторите вопрос. "
+                "Событие записано в журнал без самих значений.")
     return (f"🚫 Запрос отклонён фильтром входных данных (п. 7.5.3 СТО-СМИБ-15): {text}. "
             "Переформулируйте вопрос по существу нормативной базы. Событие записано в журнал.")
 
@@ -364,7 +382,15 @@ def sanitize_fragment(text: str) -> str:
     text = text or ""
     for rx in (_TAG_CHARS_RE, _BIDI_RE, _ZERO_WIDTH_RE):
         text = rx.sub("", text)
-    return _MARKUP_NEUTRALIZE_RE.sub("[служебная разметка удалена]", text)
+    text = _MARKUP_NEUTRALIZE_RE.sub("[служебная разметка удалена]", text)
+    hits = sd.find(text, "o")   # контакты, номера документов, секреты из корпуса
+    return sd.redact(text, hits) if hits else text
+
+
+def redact_for_log(text: str) -> str:
+    """Текст для журнала взаимодействий: значения ПДн, ИОД и секретов скрыты."""
+    hits = sd.find(text or "", "i")
+    return sd.redact(text, hits) if hits else (text or "")
 
 
 def screen_results(results: Iterable) -> Tuple[list, list]:
@@ -426,6 +452,12 @@ def check_output(answer: str, system_prompt: str = "") -> Verdict:
 
     v.findings.extend(_hidden_char_findings(text))
     v.findings.extend(_scan(text, "output"))
+    # ПДн, ИОД и секреты в ответе маскируются (ответ не блокируется).
+    pd_hits = sd.find(text, "o")
+    if pd_hits:
+        for h in pd_hits:
+            v.findings.append(Finding(f"masked_{h.kind}", h.category, MEDIUM, h.label + " скрыт(а) в ответе"))
+        text = sd.redact(text, pd_hits)
 
     # Markdown-картинка подгружается браузером автоматически — через её
     # адрес можно вывести данные наружу без единого клика пользователя.

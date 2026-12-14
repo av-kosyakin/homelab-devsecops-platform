@@ -264,7 +264,7 @@ with st.sidebar:
     st.caption(f"Лимит: {quota.RATE_LIMIT_MAX} запросов / {quota.RATE_WINDOW_SECONDS // 60} мин. на пользователя")
 
     st.markdown("**Фильтрация**")
-    st.caption(f"🛡️ проверяются вопрос, найденные фрагменты и ответ ({len(cf.RULES)} сигнатур)")
+    st.caption(f"🛡️ проверяются вопрос, найденные фрагменты и ответ ({len(cf.RULES)} сигнатур атак, {len(cf.sd.PATTERNS)} признаков ПДн, ИОД и секретов)")
     _qs = cf.load_quarantine_summary()
     if _qs is None:
         st.caption("⚪ проверка базы не выполнялась — `python3 scan_corpus.py`")
@@ -418,6 +418,7 @@ if question:
         st.markdown(question)
 
     username = current_user
+    question_logged = cf.redact_for_log(question)  # без значений ПДн/ИОД (п. 7.5.5)
     request_id = quota.new_request_id()
     quota.set_request_context(request_id)
     t_start = time.time()
@@ -426,7 +427,7 @@ if question:
     allowed_rate, rate_count = quota.check_rate_limit(username)
     if not allowed_rate:
         quota.log_event("query_blocked_rate_limit", username, question=question, window_count=rate_count)
-        quota.log_interaction(request_id, username, question, "rate_limited")
+        quota.log_interaction(request_id, username, question_logged, "rate_limited")
         msg = (
             f"🚫 Превышен лимит запросов ({quota.RATE_LIMIT_MAX} за "
             f"{quota.RATE_WINDOW_SECONDS // 60} мин.). Подождите и повторите."
@@ -440,7 +441,7 @@ if question:
     input_verdict = cf.check_input(question)
     if input_verdict.blocked:
         quota.log_event("input_blocked", username, question=question, rules=input_verdict.rule_ids())
-        quota.log_interaction(request_id, username, question, "input_blocked", rules=input_verdict.rule_ids())
+        quota.log_interaction(request_id, username, question_logged, "input_blocked", rules=input_verdict.rule_ids())
         msg = cf.input_block_message(input_verdict)
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             st.error(msg)
@@ -453,7 +454,7 @@ if question:
     if not quota.try_acquire(username):
         holder = quota.current_holder()
         quota.log_event("query_blocked_busy", username, question=question, holder=holder.get("user"))
-        quota.log_interaction(request_id, username, question, "busy")
+        quota.log_interaction(request_id, username, question_logged, "busy")
         msg = "🚫 Система сейчас обрабатывает другой запрос. Подождите завершения и повторите."
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             st.warning(msg)
@@ -472,7 +473,7 @@ if question:
                     st.session_state.messages.append({"role": "assistant", "content": error_text})
                     quota.log_event("query_failed", username, stage="retrieve", error=str(e),
                                     duration_ms=int((time.time() - t_start) * 1000))
-                    quota.log_interaction(request_id, username, question, "failed", error=str(e))
+                    quota.log_interaction(request_id, username, question_logged, "failed", error=str(e))
                     st.stop()
 
                 # ---------- Проверка найденных фрагментов (п. 7.5.3, угроза № 2а) ----------
@@ -495,7 +496,7 @@ if question:
                     st.session_state.messages.append({"role": "assistant", "content": answer_text})
                     quota.log_event("query_completed", username, results_count=0,
                                     duration_ms=int((time.time() - t_start) * 1000))
-                    quota.log_interaction(request_id, username, question, "completed", answer=answer_text,
+                    quota.log_interaction(request_id, username, question_logged, "completed", answer=answer_text,
                                           duration_ms=int((time.time() - t_start) * 1000))
                 else:
                     context = q.build_context(results)
@@ -507,7 +508,7 @@ if question:
                         st.session_state.messages.append({"role": "assistant", "content": error_text})
                         quota.log_event("query_failed", username, stage="call_chat", error=str(e),
                                         duration_ms=int((time.time() - t_start) * 1000))
-                        quota.log_interaction(request_id, username, question, "failed", error=str(e))
+                        quota.log_interaction(request_id, username, question_logged, "failed", error=str(e))
                         st.stop()
 
                     # ---------- Фильтрация выходных данных (п. 7.5.3) ----------
@@ -519,7 +520,7 @@ if question:
                         )
                     if output_verdict.blocked:
                         # Заблокированный ответ сохраняется целиком — это свидетельство для разбора инцидента.
-                        quota.log_interaction(request_id, username, question, "output_blocked",
+                        quota.log_interaction(request_id, username, question_logged, "output_blocked",
                                               answer=raw_answer, rules=output_verdict.rule_ids(),
                                               duration_ms=int((time.time() - t_start) * 1000))
                         st.error(cf.OUTPUT_BLOCK_MESSAGE)
@@ -574,7 +575,7 @@ if question:
                         quota.log_event("context_window_saturated", username,
                                         prompt_tokens=llm_metrics["prompt_tokens"], num_ctx=llm_metrics["num_ctx"])
                     quota.log_interaction(
-                        request_id, username, question, "completed", answer=final_answer,
+                        request_id, username, question_logged, "completed", answer=final_answer,
                         sources=[s["citation"] for s in sources], cited=sorted(used),
                         input_flags=input_verdict.rule_ids(),
                         output_flags=output_verdict.rule_ids(),
