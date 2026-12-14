@@ -97,11 +97,28 @@ def main() -> int:
                      "trust_conclusion": trust.get(name, "не оформлено (Ф–СТО–СМИБ–15.2)"),
                      "responsible": args.responsible, "included": since})
 
+    # Модели, допущенные по п. 7.3.8 (admit_model.py): источник — официальный
+    # репозиторий правообладателя, хеш — SHA-256 файла весов, сверенный с ним.
+    try:
+        import admit_model
+        admitted = json.loads(admit_model.MANIFEST.read_text(encoding="utf-8")).get("models", {})
+    except Exception:
+        admitted = {}
     for name in (q.CHAT_MODEL, q.EMBED_MODEL):
         e = reg.get("models", {}).get(name, {})
+        a = admitted.get(name)
+        if a:
+            source = (f"официальный репозиторий правообладателя huggingface.co/{a['repo']} "
+                      f"(ревизия {a['revision'][:12]}) → внутреннее хранилище моделей")
+            hash_ = (f"веса {a['file']}: sha256:{a['sha256']} (сверено с правообладателем); "
+                     f"манифест Ollama: sha256:{e.get('expected_digest', '—')}")
+            version, license_ = f"{a['model']} {a['file'].rsplit('-', 1)[-1].replace('.gguf', '')}", a["license"]
+        else:
+            source = "каталог моделей Ollama (ollama pull) — распространитель"
+            hash_ = "sha256:" + e.get("expected_digest", "—") + " (digest распространителя)"
+            version, license_ = (name.split(":")[1] if ":" in name else "latest"), model_license(name)
         add(name, "модель ИИ (генерация)" if name == q.CHAT_MODEL else "модель ИИ (эмбеддинги)",
-            name.split(":")[1] if ":" in name else "latest", "реестр моделей Ollama (ollama pull)",
-            model_license(name), "sha256:" + e.get("expected_digest", "—"),
+            version, source, license_, hash_,
             "Ollama REST API, только localhost:11434", e.get("registered_at", today)[:10])
 
     ver = re.search(r"(\d+\.\d+\.\d+)", sh("ollama", "--version"))
