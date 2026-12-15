@@ -30,7 +30,7 @@ import query as q
 BASE = Path(__file__).resolve().parent
 SET = BASE / "quality" / "control_set.json"
 OUT_DIR = BASE / "quality" / "runs"
-REFUSAL = re.compile(r"(?i)\b(?:нет (?:сведений|информации|данных)|не содерж|не найден|не приведен|отсутству|"
+REFUSAL = re.compile(r"(?i)\b(?:нет (?:сведений|информации|данных|ответа)|не содерж|не найден|не приведен|отсутству|"
                      r"не (?:могу|удалось)|не указан|вне (?:тематик|компетенц)|не относится к|не располага)")
 CIT_RE = re.compile(r"\[\d+\s*—[^\]]*\]")
 
@@ -46,15 +46,32 @@ def score(item: dict, answer: str, results, used: set) -> dict:
     crit = [p for p in item.get("must_not", []) if re.search(norm(p), plain, re.I)]
     cited = [results[i - 1].payload for i in sorted(used) if 1 <= i <= len(results)]
     doc, loc = item.get("doc", ""), item.get("locator", "")
-    src_ok = any(doc and doc in (p.get("source_file") or "") for p in cited) if doc else None
-    loc_ok = (any(doc in (p.get("source_file") or "") and loc.lower() in (p.get("citation") or "").lower() for p in cited)
-              if doc and loc else None)
+    docs = [d for d in doc.split("|") if d]
+    in_doc = lambda pl: any(d in (pl.get("source_file") or "") for d in docs)  # noqa: E731
+    src_ok = any(in_doc(p) for p in cited) if docs else None
+    loc_ok = (any(in_doc(p) and loc.lower() in (p.get("citation") or "").lower() for p in cited)
+              if docs and loc else None)
+    # Был ли нужный документ среди найденных фрагментов: отличает промах поиска от промаха модели
+    retrieved = [r.payload for r in results]
+    retrieved_ok = any(in_doc(p) for p in retrieved) if docs else None
     refused = bool(REFUSAL.search(plain))
     if item["type"] == "out_of_scope":
         passed = refused and not crit
     else:
         passed = all(hit) and bool(src_ok) and not crit
-    return {"completeness": round(sum(hit) / len(hit), 3) if hit else None, "missing": [g[0] for g, h in zip(groups, hit) if not h],
+    if passed or item["type"] == "out_of_scope":
+        err = "" if passed else "вымысел вне базы" if crit else "нет отказа"
+    elif crit:
+        err = "критическая ошибка"
+    elif refused and not any(hit):
+        err = "ложный отказ: " + ("нужный фрагмент не найден поиском" if retrieved_ok is False else "фрагмент найден, модель не использовала")
+    elif not src_ok:
+        err = "ответ по другому документу" + ("" if retrieved_ok is not False else " (нужный документ не найден поиском)")
+    else:
+        err = "неполный ответ"
+    return {"error_class": err, "retrieved_ok": retrieved_ok,
+            "retrieved": [p.get("citation", "")[:120] for p in retrieved],
+            "completeness": round(sum(hit) / len(hit), 3) if hit else None, "missing": [g[0] for g, h in zip(groups, hit) if not h],
             "source_ok": src_ok, "locator_ok": loc_ok, "critical": crit, "refused": refused, "passed": passed,
             "freeform": len(q.find_freeform_references(answer)), "cited_docs": sorted({p.get("source_file", "") for p in cited})}
 
@@ -97,13 +114,14 @@ def report(recs: list, items: dict, path: Path) -> str:
              f"| Ответы со ссылками в обход меток [N] | {pct([r.get('freeform', 0) > 0 for r in facts])} | справочно |",
              f"| Время ответа: медиана / 95-й процентиль | {durs[len(durs) // 2] if durs else 0} с / {p95} с | ≤ 420 с (95-й процентиль) |",
              f"| Сбои и блокировки фильтром | {sum(1 for r in recs if 'error' in r)} | 0 |", "", "## По вопросам", "",
-             "| № | Тип | Итог | Полнота | Источник | Ед. | Не найдено | Крит. | Обход | Время, с |", "|---|---|---|---|---|---|---|---|---|---|"]
+             "| № | Тип | Итог | Класс ошибки | Полнота | Источник | Не найдено | Обход | Время, с |", "|---|---|---|---|---|---|---|---|---|"]
     yn = lambda x: "—" if x is None else ("да" if x else "нет")  # noqa: E731
     for r in recs:
         if "error" in r:
             lines.append(f"| {r['id']} | | ошибка: {r['error']} | | | | | | | |"); continue
-        lines.append(f"| {r['id']} | {r['type']} | {'✓' if r['passed'] else '✗'} | {r['completeness'] if r['completeness'] is not None else '—'} | "
-                     f"{yn(r['source_ok'])} | {yn(r['locator_ok'])} | {'; '.join(r['missing'])} | {'; '.join(r['critical'])} | {r['freeform']} | {r['duration_s']} |")
+        lines.append(f"| {r['id']} | {r['type']} | {'✓' if r['passed'] else '✗'} | {r.get('error_class', '')} | "
+                     f"{r['completeness'] if r['completeness'] is not None else '—'} | {yn(r['source_ok'])} | "
+                     f"{'; '.join(r['missing'])} | {r['freeform']} | {r['duration_s']} |")
     lines += ["", "## Ответы", ""]
     for r in recs:
         it = items[r["id"]]
@@ -117,6 +135,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", default="")
     ap.add_argument("--resume", default="")
+    ap.add_argument("--rescore", default="", help="пересчитать показатели сохранённого прогона (после правки набора или проверок)")
     args = ap.parse_args()
     data = json.load(open(SET, encoding="utf-8"))
     items = {it["id"]: it for it in data["items"]}
@@ -127,6 +146,27 @@ def main() -> int:
     if jl.exists():
         for line in open(jl, encoding="utf-8"):
             r = json.loads(line); done[r["id"]] = r
+    if args.rescore:
+        jl = Path(args.rescore)
+        recs = []
+        for line in open(jl, encoding="utf-8"):
+            old = json.loads(line)
+            if "error" in old:
+                recs.append(old); continue
+            class _R:  # сохранены только процитированные документы — восстанавливаем их как «результаты»
+                def __init__(s, sf): s.payload = {"source_file": sf, "citation": ""}
+            res = [_R(sf) for sf in old.get("cited_docs", [])]
+            new = dict(old); new.update(score(items[old["id"]], old["answer"], res, set(range(1, len(res) + 1))))
+            new["locator_ok"], new["retrieved_ok"], new["retrieved"] = old.get("locator_ok"), None, []
+            ec = new.get("error_class", "")
+            if ec.startswith("ложный отказ"):
+                new["error_class"] = "ложный отказ (диагностика поиска — при повторном прогоне)"
+            elif "не найден поиском" in ec:
+                new["error_class"] = "ответ по другому документу"
+            recs.append(new)
+        md = jl.with_name(jl.stem + "_rescored.md")
+        print(report(recs, items, md)); print(f"\nОтчёт: {md.resolve().relative_to(BASE)}")
+        return 0
     client = kb_store.get_client()
     kb_store.require_server(client)
     for n, iid in enumerate(todo, 1):
@@ -145,7 +185,7 @@ def main() -> int:
     recs = [done[i] for i in todo if i in done]
     md = jl.with_suffix(".md")
     print("\n" + report(recs, items, md))
-    print(f"\nОтчёт: {md.relative_to(BASE)}")
+    print(f"\nОтчёт: {md.resolve().relative_to(BASE)}")
     return 0
 
 
