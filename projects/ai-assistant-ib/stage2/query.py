@@ -45,6 +45,7 @@ CHAT_THINK = None
 # около 300 с, из них ~200 с — чтение ~21 тыс. токенов контекста. Порог —
 # база + 40 %. Окончательное значение устанавливается в ЭД (пп. 7.4.5, 7.5.9).
 PERF_TOTAL_THRESHOLD_MS = 420_000
+LEXICAL_EXTRA = 3  # гибридный поиск: до 3 фрагментов из поиска по словам сверх векторных (испытания 15.12.2026)
 TOP_K = 8  # было 6 — диагностика показала, что релевантный чанк иногда на 1-2 позиции ниже отсечки
 
 # Короткие, замкнутые нормативные акты (постановления, отдельные приказы)
@@ -65,6 +66,7 @@ TOP_K = 8  # было 6 — диагностика показала, что ре
 SMALL_DOC_CHUNK_THRESHOLD = 22  # было 40 - 378 Приказ ФСБ (26 чанков) затягивался целиком и путал модель
 
 import content_filter as cf  # noqa: E402  (п. 7.5.3 СТО-СМИБ-15)
+import lexical_search  # noqa: E402  (гибридный поиск: BM25 + синонимы)
 
 SYSTEM_PROMPT = """Ты — ассистент по вопросам информационной безопасности.
 Тебе показывают пронумерованные фрагменты документов вида:
@@ -184,6 +186,25 @@ def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K):
     response = client.query_points(collection_name=COLLECTION, query=qvec, limit=top_k)
     results: List[_Hit] = [_Hit(p.id, p.payload, p.score) for p in response.points]
 
+    # Гибридный поиск: поиск по словам (BM25) находит то, что векторный поиск
+    # ставит низко, — фрагмент-определение термина, фрагмент названного в
+    # вопросе документа, формулировку НПА для разговорного слова вопроса
+    # («Роскомнадзор»). Добавляются только фрагменты, которых нет среди векторных.
+    if LEXICAL_EXTRA:
+        try:
+            have = {r.id for r in results}
+            added = 0
+            for pid, payload, _score in lexical_search.search(client, question, limit=LEXICAL_EXTRA + top_k):
+                if pid in have:
+                    continue
+                results.append(_Hit(pid, dict(payload, _via="lexical"), None))
+                have.add(pid)
+                added += 1
+                if added >= LEXICAL_EXTRA:
+                    break
+        except Exception as e:  # поиск по словам — дополнение: его сбой не должен ломать ответ
+            print(f"[lexical_search] {type(e).__name__}: {e}", file=sys.stderr)
+
     # Эвристика "сводный чанк документа": диагностика (diag_rank3/4.py)
     # показала, что чистый косинусный поиск систематически недооценивает
     # длинные сводные чанки-таблицы даже при абсолютно точных данных — узкий
@@ -274,7 +295,9 @@ def call_chat_with_metrics(context: str, question: str, think=None, num_ctx=None
     think = CHAT_THINK if think is None else think
     num_ctx = num_ctx or CHAT_NUM_CTX
     model = model or CHAT_MODEL
-    user_msg = f"Фрагменты документов:\n\n{context}\n\nВопрос: {question}"
+    # Справка о терминах вопроса (не источник): связывает слово вопроса с
+    # формулировкой НПА — «Роскомнадзор» = «уполномоченный орган…» (Q04).
+    user_msg = f"{lexical_search.glossary_note(question)}Фрагменты документов:\n\n{context}\n\nВопрос: {question}"
     resp = requests.post(
         f"{OLLAMA_URL}/api/chat",
         json={

@@ -219,7 +219,7 @@ PROTECTED_FILES = [
     "migrate_to_server.py", "setup_qdrant_key.py", "qdrant/docker-compose.yml",
     ".streamlit/config.toml", "requirements.txt",
     "admit_model.py", "modelfiles/qwen3-8b-official_q4_k_m.Modelfile",
-    "sensitive_data.py", "check_egress.py",
+    "sensitive_data.py", "check_egress.py", "lexical_search.py",
 ]
 CONFIG_CHECK_INTERVAL = 300  # секунд между периодическими проверками
 

@@ -381,7 +381,8 @@ def render_perf(llm_metrics, duration_ms):
 def render_sources(sources, used, suspicious):
     with st.expander(f"📎 Источники ({len(sources)})"):
         for i, s in enumerate(sources, start=1):
-            score_str = f"{s['score']:.3f}" if s["score"] is not None else "подтянут по документу"
+            score_str = (f"{s['score']:.3f}" if s["score"] is not None
+                         else "найден по словам вопроса" if s.get("via") == "lexical" else "подтянут по документу")
             mark = "✅" if i in used else "⚪"
             st.markdown(f"{mark} **[{i}]** {s['citation']}  _(score: {score_str})_")
     if suspicious:
@@ -535,7 +536,7 @@ if question:
                     reused_citations = q.find_reused_citations(final_answer, results)
                     document_mismatches = q.find_document_mismatches(final_answer, results)
                     coverage_warning = q.citation_coverage_warning(used, results)
-                    sources = [{"citation": r.payload["citation"], "score": r.score} for r in results]
+                    sources = [{"citation": r.payload["citation"], "score": r.score, "via": r.payload.get("_via")} for r in results]
 
                     render_answer_with_inline_warnings(
                         final_answer, level_mismatches, reused_citations,
