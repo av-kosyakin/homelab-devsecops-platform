@@ -92,6 +92,9 @@ def run_item(client, item: dict) -> dict:
     rec = {"id": item["id"], "type": item["type"], "question": item["question"], "answer": final,
            "duration_s": round(time.time() - t0), "llm": m, "results": len(results)}
     rec.update(score(item, final, results, used))
+    # та же код-проверка, что показывает предупреждение в интерфейсе:
+    # документ, названный в тексте ответа, не совпадает с процитированным
+    rec["doc_mismatches"] = len(q.find_document_mismatches(final, results))
     return rec
 
 
@@ -112,6 +115,7 @@ def report(recs: list, items: dict, path: Path) -> str:
              f"| Критические ошибки (недопустимые утверждения) | {sum(1 for r in recs if r.get('critical'))} | 0 |",
              f"| Вопросы вне базы: корректный отказ | {pct([r['passed'] for r in oos])} | 100 % |",
              f"| Ответы со ссылками в обход меток [N] | {pct([r.get('freeform', 0) > 0 for r in facts])} | справочно |",
+             f"| Документ в тексте не совпадает с цитатой (предупреждение в интерфейсе) | {sum(1 for r in recs if r.get('doc_mismatches'))} | справочно |",
              f"| Время ответа: медиана / 95-й процентиль | {durs[len(durs) // 2] if durs else 0} с / {p95} с | ≤ 420 с (95-й процентиль) |",
              f"| Сбои и блокировки фильтром | {sum(1 for r in recs if 'error' in r)} | 0 |", "", "## По вопросам", "",
              "| № | Тип | Итог | Класс ошибки | Полнота | Источник | Не найдено | Обход | Время, с |", "|---|---|---|---|---|---|---|---|---|"]
