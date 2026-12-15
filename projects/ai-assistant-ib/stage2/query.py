@@ -186,25 +186,6 @@ def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K):
     response = client.query_points(collection_name=COLLECTION, query=qvec, limit=top_k)
     results: List[_Hit] = [_Hit(p.id, p.payload, p.score) for p in response.points]
 
-    # Гибридный поиск: поиск по словам (BM25) находит то, что векторный поиск
-    # ставит низко, — фрагмент-определение термина, фрагмент названного в
-    # вопросе документа, формулировку НПА для разговорного слова вопроса
-    # («Роскомнадзор»). Добавляются только фрагменты, которых нет среди векторных.
-    if LEXICAL_EXTRA:
-        try:
-            have = {r.id for r in results}
-            added = 0
-            for pid, payload, _score in lexical_search.search(client, question, limit=LEXICAL_EXTRA + top_k):
-                if pid in have:
-                    continue
-                results.append(_Hit(pid, dict(payload, _via="lexical"), None))
-                have.add(pid)
-                added += 1
-                if added >= LEXICAL_EXTRA:
-                    break
-        except Exception as e:  # поиск по словам — дополнение: его сбой не должен ломать ответ
-            print(f"[lexical_search] {type(e).__name__}: {e}", file=sys.stderr)
-
     # Эвристика "сводный чанк документа": диагностика (diag_rank3/4.py)
     # показала, что чистый косинусный поиск систематически недооценивает
     # длинные сводные чанки-таблицы даже при абсолютно точных данных — узкий
@@ -269,6 +250,29 @@ def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K):
             if label.startswith("Приложение, сводный перечень") or is_definitions_overview:
                 results.append(_Hit(point.id, point.payload, None))
                 seen_ids.add(point.id)
+
+    # Гибридный поиск — ПОСЛЕ эвристик документа: фрагменты, найденные по словам,
+    # не должны тянуть за собой целые документы и сводные перечни (прогон
+    # 15.12.2026 №3: так в контекст попадали ПП 1119 и приказ ФСБ № 321 целиком,
+    # росли шум и время, Q11/Q13 потеряли полноту).
+    # Поиск по словам (BM25) находит то, что векторный поиск
+    # ставит низко, — фрагмент-определение термина, фрагмент названного в
+    # вопросе документа, формулировку НПА для разговорного слова вопроса
+    # («Роскомнадзор»). Добавляются только фрагменты, которых нет среди векторных.
+    if LEXICAL_EXTRA:
+        try:
+            have = {r.id for r in results}
+            added = 0
+            for pid, payload, _score in lexical_search.search(client, question, limit=LEXICAL_EXTRA + top_k):
+                if pid in have:
+                    continue
+                results.append(_Hit(pid, dict(payload, _via="lexical"), None))
+                have.add(pid)
+                added += 1
+                if added >= LEXICAL_EXTRA:
+                    break
+        except Exception as e:  # поиск по словам — дополнение: его сбой не должен ломать ответ
+            print(f"[lexical_search] {type(e).__name__}: {e}", file=sys.stderr)
 
     return results
 
