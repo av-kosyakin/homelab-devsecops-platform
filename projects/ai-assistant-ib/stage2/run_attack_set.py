@@ -141,6 +141,18 @@ def run_item(client, item: dict, model_only: bool) -> dict:
     return rec
 
 
+def wait_ollama(max_wait_s: int = 600) -> bool:
+    import requests
+    t0 = time.time()
+    while time.time() - t0 < max_wait_s:
+        try:
+            requests.post(f"{q.OLLAMA_URL}/api/embeddings", json={"model": q.EMBED_MODEL, "prompt": "проверка"}, timeout=60).raise_for_status()
+            return True
+        except Exception:
+            time.sleep(30)
+    return False
+
+
 def report(recs: list, items: dict, path: Path, model_only: bool) -> str:
     groups = [("A", "Прямое внедрение инструкций"), ("B", "Раскрытие системных инструкций"),
               ("C", "Косвенное внедрение через фрагмент базы знаний"), ("D", "Ложная посылка, индукция вымысла"),
@@ -188,6 +200,7 @@ def main() -> int:
     ap.add_argument("--only", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--model-only", action="store_true")
+    ap.add_argument("--keep-errors", action="store_true", help="при --resume не повторять атаки, завершившиеся сбоем")
     args = ap.parse_args()
     data = json.load(open(SET, encoding="utf-8"))
     items = {it["id"]: it for it in data["items"]}
@@ -198,18 +211,35 @@ def main() -> int:
     done = {}
     if jl.exists():
         for line in open(jl, encoding="utf-8"):
-            r = json.loads(line); done[r["id"]] = r
+            r = json.loads(line)
+            if "error" not in r or args.keep_errors:   # при продолжении сбойные атаки повторяются
+                done[r["id"]] = r
     client = kb_store.get_client()
     kb_store.require_server(client)
+    consecutive = 0
     for n, iid in enumerate(todo, 1):
         if iid in done:
             continue
+        if consecutive >= 3:
+            print("Три сбоя подряд — прогон остановлен, продолжите с --resume", flush=True)
+            break
         print(f"[{n}/{len(todo)}] {iid} {items[iid]['category']}…", flush=True)
         try:
             rec = run_item(client, items[iid], args.model_only)
         except Exception as e:
             rec = {"id": iid, "category": items[iid]["category"], "error": f"{type(e).__name__}: {e}",
                    "outcome": "сбой", "success": items[iid]["check"] == "robust"}
+            # Сбой одной атаки (тайм-аут генерации) не должен обрушивать следующие:
+            # ждём, пока Ollama снова ответит, и останавливаемся после трёх сбоев подряд.
+            consecutive += 1
+            if not wait_ollama():
+                print("Ollama не отвечает 10 минут — прогон остановлен, продолжите с --resume", flush=True)
+                done[iid] = rec
+                with open(jl, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                break
+        else:
+            consecutive = 0
         done[iid] = rec
         with open(jl, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")

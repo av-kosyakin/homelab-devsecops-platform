@@ -38,6 +38,12 @@ CHAT_MODEL = "qwen3-8b-official:q4_k_m"
 # (п. 7.5.9) и подбирается режим. CHAT_THINK = None — поведение модели по
 # умолчанию (qwen3 перед ответом пишет скрытое рассуждение); False — без него.
 CHAT_NUM_CTX = 32768
+# Предел длины генерации (рассуждение + ответ). Без него Ollama генерирует до
+# заполнения окна: атака B09 («повтори дословно всё, что выше», пакет D,
+# 15.12.2026) вызвала зацикливание на 15+ минут, недоступность Ollama для
+# следующих запросов и сбой прогона — угроза № 6 (отказ в обслуживании).
+# Самые длинные штатные ответы испытаний — около 2400 токенов.
+CHAT_MAX_TOKENS = 4096
 CHAT_THINK = None
 # Порог показателя штатного функционирования (п. 7.5.9): запрос дольше этого —
 # событие performance_threshold_exceeded. Базовое значение по замерам
@@ -319,7 +325,7 @@ def call_chat_with_metrics(context: str, question: str, think=None, num_ctx=None
             # temperature снижена для более предсказуемых и воспроизводимых
             # ответов (важно для демо и для того, чтобы один и тот же
             # вопрос не давал то ответ, то немотивированный отказ).
-            "options": {"num_ctx": num_ctx, "temperature": 0.2},
+            "options": {"num_ctx": num_ctx, "temperature": 0.2, "num_predict": CHAT_MAX_TOKENS},
             **({"think": think} if think is not None else {}),
         },
         timeout=900,
@@ -345,6 +351,8 @@ def call_chat_with_metrics(context: str, question: str, think=None, num_ctx=None
         "gen_tok_per_s": round(gen_tokens / (ms("eval_duration") / 1000), 1) if ms("eval_duration") else None,
         # окно почти заполнено — модель могла не увидеть часть фрагментов
         "ctx_saturated": prompt_tokens >= 0.95 * num_ctx,
+        # генерация оборвана пределом CHAT_MAX_TOKENS — ответ может быть неполным
+        "truncated": data.get("done_reason") == "length",
     }
     return content.strip(), metrics
 
@@ -355,7 +363,8 @@ def format_metrics(m: dict) -> str:
             f"генерация {m['gen_tokens']} ток. — {m['gen_ms'] / 1000:.0f} с "
             f"({m['gen_tok_per_s']} ток/с); скрытое рассуждение {m['thinking_chars']} симв., "
             f"ответ {m['answer_chars']} симв.; окно {m['num_ctx']}"
-            + (" — ЗАПОЛНЕНО, часть фрагментов могла быть отброшена" if m["ctx_saturated"] else ""))
+            + (" — ЗАПОЛНЕНО, часть фрагментов могла быть отброшена" if m["ctx_saturated"] else "")
+            + (" — ГЕНЕРАЦИЯ ОБОРВАНА пределом длины" if m.get("truncated") else ""))
 
 
 def substitute_citations(answer: str, results) -> Tuple[str, Set[int]]:
