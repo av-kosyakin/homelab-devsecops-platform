@@ -1,0 +1,21 @@
+[theme]
+base = "light"
+primaryColor = "#B3261E"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F4F6"
+textColor = "#1A1A1A"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+[server]
+# п. 7.5.2 СТО-СМИБ-15: интерфейс доступен только с этого компьютера.
+# Для публикации в сети — обратный прокси с HTTPS, а не смена адреса.
+address = "127.0.0.1"
+# контур разработки — отдельный порт, контур эксплуатации (stage2) остается на 8501
+port = 8502
+enableXsrfProtection = true

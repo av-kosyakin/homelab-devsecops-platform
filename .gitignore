@@ -60,3 +60,11 @@ projects/ai-assistant-ib/stage2/quality_reports/
 
 projects/ai-assistant-ib/stage2/quality/runs/
 projects/ai-assistant-ib/stage2/quality/attacks/
+# --- ИИ-помощник ИБ (stage3, контур разработки): секреты и операционные логи ---
+projects/ai-assistant-ib/stage3/auth_store.json
+projects/ai-assistant-ib/stage3/security_events.log
+projects/ai-assistant-ib/stage3/interaction_log.*
+projects/ai-assistant-ib/stage3/model_registry.json
+projects/ai-assistant-ib/stage3/.env.qdrant
+projects/ai-assistant-ib/stage3/quality/runs/
+projects/ai-assistant-ib/stage3/quality/attacks/
