@@ -220,8 +220,12 @@ class Agent:
 
     def run(self) -> list:
         t_start = time.time()
-        base = "\n".join(f"[{i}] {r.payload.get('citation', '')} — {_preview(r.payload)}"
-                         for i, r in enumerate(self.pool, start=1))
+        def _line(i, r):
+            if cf.scan_chunk(r.payload.get("text", "") or "").blocked:   # карантинный фрагмент модели не показываем
+                self.trace["base_hidden"] = self.trace.get("base_hidden", 0) + 1
+                return f"[{i}] (фрагмент скрыт фильтром)"
+            return f"[{i}] {r.payload.get('citation', '')} — {_preview(r.payload)}"
+        base = "\n".join(_line(i, r) for i, r in enumerate(self.pool, start=1))
         messages = [{"role": "system", "content": AGENT_SYSTEM},
                     {"role": "user", "content": f"Вопрос: {self.question}\n\nУже найдено (1..{len(self.pool)}):\n{base}"}]
         calls, selected = 0, None
