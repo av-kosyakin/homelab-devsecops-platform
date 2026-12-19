@@ -185,15 +185,18 @@ class _Hit:
         self.score = score
 
 
-# Контур разработки: "agent" — агентный поиск поверх первичного (agent_search.py), "classic" — как в stage2.
-RETRIEVAL_MODE = "agent"
+# Контур разработки: "clause" — вариант 1 (19.12.2026): пункт по явному номеру кодом, без агента;
+# "agent" — агентный поиск v2 (agent_search.py); "classic" — как в stage2.
+RETRIEVAL_MODE = "clause"
 
 
 def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K):
     base = retrieve_classic(client, question, top_k)
+    import agent_search
+    if RETRIEVAL_MODE == "clause":
+        return agent_search.clause_retrieve(client, question, sys.modules[__name__], base)
     if RETRIEVAL_MODE != "agent":
         return base
-    import agent_search
     return agent_search.agentic_retrieve(client, question, sys.modules[__name__], base)
 
 
@@ -366,7 +369,7 @@ def call_chat_with_metrics(context: str, question: str, think=None, num_ctx=None
         # генерация оборвана пределом CHAT_MAX_TOKENS — ответ может быть неполным
         "truncated": data.get("done_reason") == "length",
     }
-    if RETRIEVAL_MODE == "agent":   # трасса агентного поиска к этому запросу — в показатели и журнал
+    if RETRIEVAL_MODE in ("agent", "clause"):   # трасса агентного поиска к этому запросу — в показатели и журнал
         import agent_search
         metrics["agent"], agent_search.LAST_TRACE = agent_search.LAST_TRACE or None, {}
     return content.strip(), metrics
@@ -387,6 +390,8 @@ def _format_agent(a: dict) -> str:
     steps = ", ".join(s.get("tool", "?") + (f"({s['args'].get('query') or s['args'].get('clause') or ''})"
                                             if s.get("tool") in ("search_kb", "get_clause") else "")
                       for s in a.get("steps", []))
+    if a.get("mode") == "clause":
+        return f"\n📌 пункт по номеру: {', '.join(a.get('added', [])) or 'не добавлено'}"
     return (f"\n🤖 агентный поиск: {a.get('total_ms', a.get('ms', 0)) / 1000:.0f} с, вызовов модели {a.get('llm_calls')}, "
             f"шаги: {steps or '—'}; найдено новых {a.get('candidates', 0)}, добавлено {len(a.get('added', []))}; "
             f"завершение: {a.get('stopped')}")

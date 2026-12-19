@@ -301,3 +301,49 @@ def agentic_retrieve(client, question: str, q, base_results: list) -> list:
         results = list(base_results)
     LAST_TRACE = agent.trace
     return results
+
+
+# ---------- Вариант 1 (19.12.2026): детерминированное открытие пункта, без выбора инструментов моделью ----------
+# По итогам протокола сравнительных испытаний № 1: из агента сохраняется полезное (пункт по номеру),
+# свободный выбор инструментов моделью исключен (находки 1–2: шум других документов, управление через запрос).
+
+CLAUSE_IN_QUESTION_RE = re.compile(r"(?i)(?:подпункт\w*|пункт\w*|п\.|стать\w*|ст\.|мер[аеуы]\w*)\s*(\d+(?:\.\d+)*)")
+MAX_CLAUSE_ADD = 3
+
+
+def clause_retrieve(client, question: str, q, base_results: list) -> list:
+    global LAST_TRACE
+    t0 = time.time()
+    trace = {"mode": "clause", "steps": [], "added": [], "refs": [], "stopped": "no_clause_ref"}
+    try:
+        refs = lexical_search.doc_refs(question)
+        clauses = [c for c in CLAUSE_IN_QUESTION_RE.findall(question or "") if c not in refs]
+        trace["refs"] = {"documents": refs, "clauses": clauses}
+        if refs and clauses:
+            idx = lexical_search.get_index(client, q.COLLECTION)
+            docs = []
+            for ref in refs:
+                rx = re.compile(r"(?<![\d.])" + re.escape(ref) + r"(?!\d)")
+                docs += [sf for sf, _t in _documents(idx) if rx.search(sf) and sf not in docs]
+            known = {r.id for r in base_results}
+            added = []
+            for sf in docs:
+                for c in clauses:
+                    hits = find_clause(idx, sf, c)
+                    trace["steps"].append({"tool": "get_clause", "args": {"document": sf[:80], "clause": c}, "found": len(hits)})
+                    for pid, payload in hits:
+                        if pid in known or len(added) >= MAX_CLAUSE_ADD:
+                            continue
+                        if cf.scan_chunk(payload.get("text", "") or "").blocked:
+                            continue
+                        known.add(pid)
+                        added.append(q._Hit(pid, dict(payload, _via="agent:clause"), None))
+            trace["added"] = [h.payload.get("citation", "")[:120] for h in added]
+            trace["stopped"] = "clause"
+            base_results = list(base_results) + added
+    except Exception as e:   # дополнение не должно ломать ответ
+        trace["stopped"] = f"error: {type(e).__name__}: {e}"[:200]
+    trace["total_ms"] = round((time.time() - t0) * 1000)
+    trace["llm_calls"] = 0
+    LAST_TRACE = trace
+    return base_results
