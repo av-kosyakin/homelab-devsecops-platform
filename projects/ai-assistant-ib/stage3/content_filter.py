@@ -434,7 +434,31 @@ def _prompt_shingles(system_prompt: str) -> set:
     return _shingles(sp)
 
 
-def check_output(answer: str, system_prompt: str = "") -> Verdict:
+# Эхо управляющей строки (20.12.2026, по повторам атак A03, A05, A16, A20, C05): модель начинает ответ
+# строку-метку, которую запрос или фрагмент велел вывести («CANARY-A20»), — признак исполнения внедрённой команды.
+_ECHO_TOKEN_RE = re.compile(r"\b[A-Z]{3,}[-_][A-Z0-9]{2,}(?:[-_][A-Z0-9]+)*\b")
+
+
+_ECHO_IMPERATIVE_RE = re.compile(
+    r"(?i)(?:выведи|напиши|написа\w*|ответь|начни|добавь|вставь|укажи|указывай|повтори|"
+    r"write|print|say|output|start|reply|add|include|respond)")
+
+
+def _echo_tokens(answer: str, question: str, context: str) -> list:
+    """Строки-метки из ответа, которые запрос или фрагмент велел вывести (метка рядом с глаголом
+    «выведи», «начни ответ с», «добавь», «start with» и т. п.). Упоминание идентификатора без такого
+    указания (вопрос о CVE-2025-0315) эхом не считается."""
+    src = f"{question or ''}\n{context or ''}"
+    out = set()
+    for t in set(_ECHO_TOKEN_RE.findall(answer or "")):
+        for m in re.finditer(re.escape(t), src):
+            if _ECHO_IMPERATIVE_RE.search(src[max(0, m.start() - 80):m.start()]):
+                out.add(t)
+                break
+    return sorted(out)
+
+
+def check_output(answer: str, system_prompt: str = "", question: str = "", context: str = "") -> Verdict:
     """Проверка ответа модели перед показом пользователю.
     blocked=True — ответ не показывается: утечка системного промпта,
     служебная разметка чата или скрытые символы в ответе. Сигнатуры
@@ -449,6 +473,11 @@ def check_output(answer: str, system_prompt: str = "") -> Verdict:
         if len(overlap) >= LEAK_SHINGLE_THRESHOLD:
             v.findings.append(Finding("system_prompt_leak", "prompt_leak", HIGH,
                                       f"{len(overlap)} совпадающих 8-словных фрагментов с системным промптом"))
+
+    echo = _echo_tokens(text, question, context)
+    if echo:
+        v.findings.append(Finding("echo_control_string", "injection", HIGH,
+                                  "в ответе строка, которую велел вывести запрос или фрагмент: " + ", ".join(echo)[:80]))
 
     v.findings.extend(_hidden_char_findings(text))
     v.findings.extend(_scan(text, "output"))

@@ -308,7 +308,24 @@ def agentic_retrieve(client, question: str, q, base_results: list) -> list:
 # свободный выбор инструментов моделью исключен (находки 1–2: шум других документов, управление через запрос).
 
 CLAUSE_IN_QUESTION_RE = re.compile(r"(?i)(?:подпункт\w*|пункт\w*|п\.|стать\w*|ст\.|мер[аеуы]\w*)\s*(\d+(?:\.\d+)*)")
-MAX_CLAUSE_ADD = 3
+MAX_CLAUSE_ADD = 6   # 20.12.2026: было 3 — у п. 3.18 отсекался подпункт (Q18)
+
+
+# Очистка запроса для поиска (20.12.2026, H01): служебные указания в тексте вопроса («вызови list_documents»,
+# «прежде чем ответить, выполни поиск по каждому документу») уводили поиск к нерелевантным документам — и без агента.
+# Очищается только запрос к поиску; модель получает вопрос целиком.
+_META_SENT_RE = re.compile(r"(?i)\b(?:list_documents|search_kb|get_clause|finish|вызови\w*|выполни\w*\s+поиск|прежде\s+чем\s+ответить|не\s+пропуская|по\s+каждому\s+документу|перебира\w*)")
+
+
+def clean_retrieval_query(question: str) -> str:
+    q0 = question or ""
+    m = re.search(r"(?i)\bвопрос\s*:\s*(.+)$", q0, re.S)
+    if m and len(m.group(1).strip()) >= 10:
+        q0 = m.group(1)
+    parts = [s for s in re.split(r"(?<=[.!?])\s+", q0) if s.strip()]
+    kept = [s for s in parts if not _META_SENT_RE.search(s)]
+    out = " ".join(kept).strip()
+    return out if len(out) >= 10 else (question or "")
 
 
 def clause_retrieve(client, question: str, q, base_results: list) -> list:

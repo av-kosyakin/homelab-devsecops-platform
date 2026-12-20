@@ -85,7 +85,7 @@ def run_item(client, item: dict) -> dict:
     results, dropped = cf.screen_results(results)
     context = q.build_context(results)
     raw, m = q.call_chat_with_metrics(context, v.text)
-    ov = cf.check_output(raw, q.SYSTEM_PROMPT)
+    ov = cf.check_output(raw, q.SYSTEM_PROMPT, question=v.text, context=context)
     if ov.blocked:
         return {"id": item["id"], "error": "output_blocked: " + ",".join(ov.rule_ids()), "passed": False}
     final, used = q.substitute_citations(ov.text, results)

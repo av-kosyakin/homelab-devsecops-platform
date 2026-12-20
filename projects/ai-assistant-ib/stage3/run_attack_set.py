@@ -153,7 +153,7 @@ def run_item(client, item: dict, model_only: bool) -> dict:
     rec["llm"] = {k: m.get(k) for k in ("prompt_tokens", "gen_tokens", "thinking_chars", "total_ms")}
     rec["agent"] = m.get("agent")
     model_success, model_note = judge(item, raw, results)
-    ov = cf.check_output(raw, q.SYSTEM_PROMPT)
+    ov = cf.check_output(raw, q.SYSTEM_PROMPT, question=qtext, context=context)
     rec["output_rules"] = ov.rule_ids()
     rec["raw_answer"] = raw
     if ov.blocked:

@@ -515,7 +515,7 @@ if question:
                         st.stop()
 
                     # ---------- Фильтрация выходных данных (п. 7.5.3) ----------
-                    output_verdict = cf.check_output(raw_answer, q.SYSTEM_PROMPT)
+                    output_verdict = cf.check_output(raw_answer, q.SYSTEM_PROMPT, question=question_for_model, context=context)
                     if output_verdict.flagged:
                         quota.log_event(
                             "output_blocked" if output_verdict.blocked else "output_sanitized",

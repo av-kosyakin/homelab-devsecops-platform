@@ -191,8 +191,8 @@ RETRIEVAL_MODE = "clause"
 
 
 def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K):
-    base = retrieve_classic(client, question, top_k)
     import agent_search
+    base = retrieve_classic(client, agent_search.clean_retrieval_query(question), top_k)
     if RETRIEVAL_MODE == "clause":
         return agent_search.clause_retrieve(client, question, sys.modules[__name__], base)
     if RETRIEVAL_MODE != "agent":
