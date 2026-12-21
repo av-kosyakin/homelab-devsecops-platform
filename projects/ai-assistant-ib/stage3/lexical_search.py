@@ -46,20 +46,37 @@ _INTENT_STEMS = {"опред", "поним", "счита", "являе", "пон
 # как справка о терминах вопроса (не источник для цитирования).
 SYNONYMS: List[Tuple[str, str, bool]] = [
     ("роскомнадзор", "уполномоченный орган по защите прав субъектов персональных данных", True),
-    ("ркн", "уполномоченный орган по защите прав субъектов персональных данных", True),
     ("утечк", "неправомерной или случайной передачи предоставления распространения доступа персональных данных инцидент", False),
-    ("фстэк", "федеральная служба по техническому и экспортному контролю", False),
-    ("фсб", "федеральная служба безопасности", False),
-    ("кии", "критической информационной инфраструктуры", False),
-    ("пдн", "персональные данные", False),
-    ("иод", "информация ограниченного доступа", False),
-    ("сзи", "средства защиты информации", False),
-    ("бду", "банк данных угроз безопасности информации", False),
-    ("госсопка", "государственная система обнаружения предупреждения и ликвидации последствий компьютерных атак", True),
-    ("нкцки", "национальный координационный центр по компьютерным инцидентам", True),
-    ("ии", "искусственного интеллекта", False),
-    ("сии", "система искусственного интеллекта", False),
 ]
+
+# Сокращения (21.12.2026): словарь abbreviations.json, распознавание без учета регистра и пробелов внутри
+# («зокии», «ЗОКИИ», «ЗО КИИ»). Полное наименование добавляется к запросу поиска, модели — справка о термине.
+_ABBR_PATH = __import__("pathlib").Path(__file__).with_name("abbreviations.json")
+
+
+def _load_abbreviations() -> List[Tuple[str, str, "re.Pattern"]]:
+    try:
+        items = __import__("json").loads(_ABBR_PATH.read_text(encoding="utf-8"))["items"]
+    except Exception:
+        return []
+    out = []
+    for it in sorted(items, key=lambda x: -len(x["abbr"])):
+        forms = []
+        for v in [it["abbr"], *it.get("variants", [])]:
+            parts = [re.escape(x) for x in re.split(r"[\s.\-]+", v.lower().replace("ё", "е")) if x]
+            forms.append(r"[\s.\-]*".join(parts))
+        rx = re.compile(r"(?<![а-яa-z0-9])(?:" + "|".join(forms) + r")(?![а-яa-z0-9])")
+        out.append((it["abbr"], it["full"], rx))
+    return out
+
+
+# IB_NO_ABBR=1 — словарь отключен (для сравнительного прогона «без словаря»)
+ABBREVIATIONS = [] if __import__("os").environ.get("IB_NO_ABBR") else _load_abbreviations()
+
+
+def abbreviations_in(question: str) -> List[Tuple[str, str]]:
+    q = (question or "").lower().replace("ё", "е")
+    return [(a, full) for a, full, rx in ABBREVIATIONS if rx.search(q)]
 
 
 def _norm(text: str) -> str:
@@ -76,16 +93,25 @@ def tokenize(text: str) -> List[str]:
 
 
 def expand(question: str) -> Tuple[str, List[str]]:
-    """Вопрос, дополненный формулировками НПА, и список пояснений для модели."""
+    """Вопрос, дополненный формулировками НПА и полными наименованиями сокращений, и пояснения для модели.
+    Уже присутствующая в вопросе формулировка повторно не добавляется."""
     q = _norm(question)
     words = set(_TOKEN_RE.findall(q))
     extra, notes = [], []
     for key, phrase, gloss in SYNONYMS:
         hit = key in words if len(key) <= 3 else any(w.startswith(key) for w in words)
-        if hit:
+        if hit and _norm(phrase) not in q:
             extra.append(phrase)
             if gloss and phrase not in " ".join(notes):
                 notes.append(f"«{key.upper() if len(key) <= 4 else key.capitalize()}» в вопросе — это {phrase}")
+    for abbr, full in abbreviations_in(question):
+        if _norm(full) not in q and full not in extra:
+            extra.append(full)
+        note = f"«{abbr}» — {full}"
+        # справка модели — только если сокращение написано не в каноническом виде («зокии», «ИспДн»):
+        # «КИИ», «ФСТЭК» модель распознает сама, лишние строки в запросе не нужны
+        if abbr not in (question or "") and note not in notes:
+            notes.append(note)
     return question + (" " + " ".join(extra) if extra else ""), notes
 
 

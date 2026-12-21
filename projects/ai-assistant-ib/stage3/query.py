@@ -197,7 +197,9 @@ ACTIVE_DOMAINS = None
 def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K, domains=None):
     import agent_search
     dom = domains if domains is not None else ACTIVE_DOMAINS
-    base = retrieve_classic(client, agent_search.clean_retrieval_query(question), top_k, domains=dom)
+    # Запрос к поиску: без служебных указаний (H01) и с полными наименованиями сокращений («зокии» → значимый объект КИИ).
+    rq = lexical_search.expand(agent_search.clean_retrieval_query(question))[0]
+    base = retrieve_classic(client, rq, top_k, domains=dom)
     if RETRIEVAL_MODE == "clause":
         return agent_search.clause_retrieve(client, question, sys.modules[__name__], base, domains=dom)
     if RETRIEVAL_MODE != "agent":
