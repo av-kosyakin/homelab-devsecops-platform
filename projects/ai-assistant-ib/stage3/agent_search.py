@@ -328,7 +328,7 @@ def clean_retrieval_query(question: str) -> str:
     return out if len(out) >= 10 else (question or "")
 
 
-def clause_retrieve(client, question: str, q, base_results: list) -> list:
+def clause_retrieve(client, question: str, q, base_results: list, domains=None) -> list:
     global LAST_TRACE
     t0 = time.time()
     trace = {"mode": "clause", "steps": [], "added": [], "refs": [], "stopped": "no_clause_ref"}
@@ -341,7 +341,9 @@ def clause_retrieve(client, question: str, q, base_results: list) -> list:
             docs = []
             for ref in refs:
                 rx = re.compile(r"(?<![\d.])" + re.escape(ref) + r"(?!\d)")
-                docs += [sf for sf, _t in _documents(idx) if rx.search(sf) and sf not in docs]
+                dom_of = {p.get("source_file"): p.get("domain", "ИБ") for p in idx.payloads}
+                docs += [sf for sf, _t in _documents(idx) if rx.search(sf) and sf not in docs
+                         and (not domains or dom_of.get(sf) in domains)]
             known = {r.id for r in base_results}
             added = []
             for sf in docs:

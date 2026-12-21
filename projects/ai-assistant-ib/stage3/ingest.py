@@ -193,6 +193,7 @@ def main() -> int:
 
         doc_title = doc_title_from_filename(pdf_path.name)
         rel_path = str(pdf_path.relative_to(DOCS_DIR))
+        domain = kb_register.domain_of(rel_path, register.get("documents", {}).get(rel_path))
 
         # Индексируются только документы из реестра с совпадающей контрольной
         # суммой (пп. 7.2.1, 7.2.9): решение о включении принимает человек.
@@ -282,6 +283,7 @@ def main() -> int:
                         "chapter": chunk.chapter,
                         "citation": chunk.citation(),
                         "text": chunk.text,
+                        "domain": domain,   # область знаний: ИБ / ТБ (21.12.2026)
                     },
                 )
             )

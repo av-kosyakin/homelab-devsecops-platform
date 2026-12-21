@@ -27,6 +27,15 @@ DOCS_DIR = BASE_DIR / "docs"
 REGISTER_PATH = BASE_DIR / "kb_documents.json"
 DEFAULT_LEGAL_BASIS = "официально опубликованный документ, находящийся в открытом доступе"
 PURPOSE = "нормативная база ИБ — соответствует назначению системы ИИ"
+# Область знаний документа (21.12.2026: база транспортной безопасности). Документы в docs/ТБ/ — «ТБ», остальные — «ИБ».
+DOMAINS = ("ИБ", "ТБ")
+PURPOSES = {"ИБ": PURPOSE, "ТБ": "нормативная база транспортной безопасности — соответствует назначению системы ИИ"}
+
+
+def domain_of(rel_path: str, entry: dict | None = None) -> str:
+    if entry and entry.get("domain") in DOMAINS:
+        return entry["domain"]
+    return "ТБ" if rel_path.replace("\\", "/").split("/")[0] == "ТБ" else "ИБ"
 
 
 def load() -> dict:
@@ -39,16 +48,17 @@ def save(reg: dict) -> None:
     REGISTER_PATH.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _entry(path: pathlib.Path, source: str, approved_by: str, legal_basis: str) -> dict:
+def _entry(path: pathlib.Path, source: str, approved_by: str, legal_basis: str, domain: str = "ИБ") -> dict:
     ocr = path.with_suffix(".ocr.txt")
     return {
+        "domain": domain,
         "sha256": integrity.hash_file(path),
         "size": path.stat().st_size,
         "source": source,
         "obtained_at": time.strftime("%Y-%m-%d", time.localtime(path.stat().st_mtime)),
         "legal_basis": legal_basis,
         "transformations": "OCR (" + ocr.name + ")" if ocr.exists() else "извлечение текстового слоя PDF",
-        "purpose_check": PURPOSE,
+        "purpose_check": PURPOSES.get(domain, PURPOSE),
         "approved_by": approved_by,
         "approved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "av_check": None,  # заполняется антивирусной проверкой (пакет C)
@@ -88,6 +98,7 @@ def main() -> int:
         p.add_argument("--approved-by", required=True, help="кто принял решение о включении")
         p.add_argument("--source", required=True, help="источник получения")
         p.add_argument("--legal-basis", default=DEFAULT_LEGAL_BASIS)
+        p.add_argument("--domain", choices=DOMAINS, default=None, help="область знаний; по умолчанию — по папке (docs/ТБ/ → ТБ)")
     sub.add_parser("check")
     sub.add_parser("list")
     args = ap.parse_args()
@@ -103,7 +114,8 @@ def main() -> int:
                 print(f"✗ нет файла {p}")
                 return 1
             rel = str(p.relative_to(DOCS_DIR))
-            reg["documents"][rel] = _entry(p, args.source, args.approved_by, args.legal_basis)
+            reg["documents"][rel] = _entry(p, args.source, args.approved_by, args.legal_basis,
+                                           args.domain or domain_of(rel))
             quota.log_event("kb_document_approved", who, document=rel, approved_by=args.approved_by,
                             sha256=reg["documents"][rel]["sha256"][:23])
             print(f"✓ {rel}")
@@ -113,7 +125,7 @@ def main() -> int:
 
     if args.cmd == "list":
         for rel, e in sorted(load()["documents"].items()):
-            print(f"  {e['approved_at'][:10]}  {e['approved_by']:<10} {rel}")
+            print(f"  {e['approved_at'][:10]}  {e['approved_by']:<10} {domain_of(rel, e)}  {rel}")
         return 0
 
     res = check()

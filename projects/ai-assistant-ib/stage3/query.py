@@ -24,7 +24,7 @@ from typing import List, Set, Tuple
 
 import requests
 from qdrant_client import QdrantClient
-from qdrant_client.models import Filter, FieldCondition, MatchValue
+from qdrant_client.models import Filter, FieldCondition, MatchValue, MatchAny
 
 QDRANT_PATH = "qdrant_data"
 COLLECTION = "ib_docs_dev"   # контур разработки (stage3): копия ib_docs, создается clone_collection.py
@@ -190,21 +190,27 @@ class _Hit:
 RETRIEVAL_MODE = "clause"
 
 
-def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K):
+# Область знаний (21.12.2026): None — все документы; ["ИБ"], ["ТБ"] — только документы области.
+ACTIVE_DOMAINS = None
+
+
+def retrieve(client: QdrantClient, question: str, top_k: int = TOP_K, domains=None):
     import agent_search
-    base = retrieve_classic(client, agent_search.clean_retrieval_query(question), top_k)
+    dom = domains if domains is not None else ACTIVE_DOMAINS
+    base = retrieve_classic(client, agent_search.clean_retrieval_query(question), top_k, domains=dom)
     if RETRIEVAL_MODE == "clause":
-        return agent_search.clause_retrieve(client, question, sys.modules[__name__], base)
+        return agent_search.clause_retrieve(client, question, sys.modules[__name__], base, domains=dom)
     if RETRIEVAL_MODE != "agent":
         return base
     return agent_search.agentic_retrieve(client, question, sys.modules[__name__], base)
 
 
-def retrieve_classic(client: QdrantClient, question: str, top_k: int = TOP_K):
+def retrieve_classic(client: QdrantClient, question: str, top_k: int = TOP_K, domains=None):
     qvec = embed(question)
     # В qdrant-client 1.10+ client.search() устарел, а в 1.20 убран совсем —
     # актуальный метод query_points() возвращает объект с полем .points.
-    response = client.query_points(collection_name=COLLECTION, query=qvec, limit=top_k)
+    flt = Filter(must=[FieldCondition(key="domain", match=MatchAny(any=list(domains)))]) if domains else None
+    response = client.query_points(collection_name=COLLECTION, query=qvec, limit=top_k, query_filter=flt)
     results: List[_Hit] = [_Hit(p.id, p.payload, p.score) for p in response.points]
 
     # Эвристика "сводный чанк документа": диагностика (diag_rank3/4.py)
@@ -284,7 +290,7 @@ def retrieve_classic(client: QdrantClient, question: str, top_k: int = TOP_K):
         try:
             have = {r.id for r in results}
             added = 0
-            for pid, payload, _score in lexical_search.search(client, question, limit=LEXICAL_EXTRA + top_k):
+            for pid, payload, _score in lexical_search.search(client, question, limit=LEXICAL_EXTRA + top_k, domains=domains):
                 if pid in have:
                     continue
                 results.append(_Hit(pid, dict(payload, _via="lexical"), None))

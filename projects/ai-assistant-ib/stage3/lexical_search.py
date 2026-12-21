@@ -198,7 +198,11 @@ def rank(idx: BM25, question: str, limit: int = 10) -> List[Tuple[int, float]]:
     return hits[:limit]
 
 
-def search(client, question: str, limit: int = 10, collection: str = "ib_docs_dev"):
-    """[(id, payload, score)] по убыванию оценки; вопрос дополнен синонимами."""
+def search(client, question: str, limit: int = 10, collection: str = "ib_docs_dev", domains=None):
+    """[(id, payload, score)] по убыванию оценки; вопрос дополнен синонимами.
+    domains — только фрагменты этих областей знаний (фрагмент без метки считается «ИБ»)."""
     idx = get_index(client, collection)
-    return [(idx.ids[i], idx.payloads[i], s) for i, s in rank(idx, question, limit)]
+    hits = rank(idx, question, limit * 5 if domains else limit)
+    if domains:
+        hits = [(i, s) for i, s in hits if idx.payloads[i].get("domain", "ИБ") in domains][:limit]
+    return [(idx.ids[i], idx.payloads[i], s) for i, s in hits]

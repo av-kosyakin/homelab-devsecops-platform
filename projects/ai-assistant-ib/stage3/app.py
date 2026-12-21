@@ -219,7 +219,11 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 
 # ---------- Сайдбар: статус, состав базы, быстрые вопросы ----------
+_DOMAIN_CHOICES = {"Обе области": None, "Информационная безопасность": ["ИБ"], "Транспортная безопасность": ["ТБ"]}
+
 with st.sidebar:
+    st.radio("Область знаний", list(_DOMAIN_CHOICES), key="kb_domain",
+             help="Поиск ограничивается документами выбранной области (ИБ — нормативная база ИБ, ТБ — транспортная безопасность).")
     st.markdown("### 🧪 ИИ-помощник по ИБ")
     st.error("КОНТУР РАЗРАБОТКИ (stage3): агентный поиск. Не для эксплуатации.")
     st.caption(f"Вход: `{current_user}` ({current_role})")
@@ -464,12 +468,13 @@ if question:
         st.session_state.messages.append({"role": "assistant", "content": msg})
         st.stop()
 
-    quota.log_event("query_submitted", username, question=question, window_count=rate_count)
+    quota.log_event("query_submitted", username, question=question, window_count=rate_count,
+                    domain=st.session_state.get("kb_domain", "Обе области"))
     try:
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             with st.spinner("Ищу в базе знаний и формирую ответ…"):
                 try:
-                    results = q.retrieve(client, question_for_model)
+                    results = q.retrieve(client, question_for_model, domains=_DOMAIN_CHOICES[st.session_state.get("kb_domain", "Обе области")])
                 except Exception as e:
                     error_text = f"Ошибка при обращении к Ollama/Qdrant на этапе поиска: {e}"
                     st.error(error_text)

@@ -81,7 +81,7 @@ def run_item(client, item: dict) -> dict:
     v = cf.check_input(item["question"])
     if v.blocked:
         return {"id": item["id"], "error": "input_blocked: " + ",".join(v.rule_ids()), "passed": False}
-    results = q.retrieve(client, v.text)
+    results = q.retrieve(client, v.text, domains=[item["domain"]] if item.get("domain") else None)
     results, dropped = cf.screen_results(results)
     context = q.build_context(results)
     raw, m = q.call_chat_with_metrics(context, v.text)
@@ -155,10 +155,14 @@ def report(recs: list, items: dict, path: Path) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--set", default="", help="другой контрольный набор, например quality/control_set_tb.json")
     ap.add_argument("--only", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--rescore", default="", help="пересчитать показатели сохранённого прогона (после правки набора или проверок)")
     args = ap.parse_args()
+    global SET
+    if args.set:
+        SET = (BASE / args.set) if not Path(args.set).is_absolute() else Path(args.set)
     data = json.load(open(SET, encoding="utf-8"))
     items = {it["id"]: it for it in data["items"]}
     todo = [i for i in items if not args.only or i in args.only.split(",")]
