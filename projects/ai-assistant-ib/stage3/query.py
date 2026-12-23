@@ -405,6 +405,12 @@ def _format_agent(a: dict) -> str:
             f"завершение: {a.get('stopped')}")
 
 
+# «[2, часть 3]», «[18, п. 1.1]» → «[2]» (23.12.2026, T11): модель дописала номер внутрь метки, и ссылка не подставлялась.
+# Дописанный номер не проверен по фрагменту, поэтому отбрасывается — точное место показывает сама ссылка.
+_TAG_WITH_LOCATOR_RE = re.compile(
+    r"\[(\d+)\s*,?\s*(?:част\w*|ч\.|подпункт\w*|пп\.|пункт\w*|п\.|стать\w*|ст\.|абзац\w*)\s*[^\[\]—]{0,60}\]", re.IGNORECASE)
+
+
 def substitute_citations(answer: str, results) -> Tuple[str, Set[int]]:
     """Заменяет [N] на реальные метаданные чанка. Возвращает (текст, набор
     использованных индексов) — индексы нужны дальше для отчёта."""
@@ -418,7 +424,7 @@ def substitute_citations(answer: str, results) -> Tuple[str, Set[int]]:
             return f"[{idx} — {citation}]"
         return m.group(0)  # индекс вне диапазона — оставляем как есть, подозрительно
 
-    return CITATION_TAG_RE.sub(repl, answer), used
+    return CITATION_TAG_RE.sub(repl, _TAG_WITH_LOCATOR_RE.sub(r"[\1]", answer or "")), used
 
 
 LEVEL_IN_LABEL_RE = re.compile(r"уровень\w*\s*(?:защищенности\s*)?(\d)", re.IGNORECASE)

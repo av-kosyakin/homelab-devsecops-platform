@@ -8,6 +8,8 @@
 # Запуск:   caffeinate -is ./run_tb.sh            всё
 #           caffeinate -is ./run_tb.sh --load     только загрузка (шаги 1–3)
 #           caffeinate -is ./run_tb.sh --test     только прогоны (шаг 4)
+#           caffeinate -is ./run_tb.sh --night    ночь: шаги 2–3, затем повторы для оценки разброса (≈ 6,5 ч):
+#               ТБ → новые вопросы ТБ (10) → ИБ → ТБ → ИБ → атаки A и C → ТБ
 cd "$(dirname "$0")" || exit 1
 source ../stage2/.venv/bin/activate || exit 1
 export PYTHONIOENCODING=utf-8
@@ -39,7 +41,7 @@ load() {
   echo "=== 2. Переиндексация — $(date '+%H:%M')"
   python3 ingest.py || stop "переиндексация"
   echo "=== 3. Регистрация конфигурации — $(date '+%H:%M')"
-  python3 register_config.py --reason "База ТБ: 18 документов, различение одинаковых номеров, словарь 1.1, область ИБ и ТБ в системной инструкции" || stop "регистрация конфигурации"
+  python3 register_config.py --reason "База ТБ: полные названия разделов в ссылках DOCX, метки вида [2, часть 3] приводятся к ссылке" || stop "регистрация конфигурации"
   echo "=== ЗАГРУЗКА ЗАВЕРШЕНА — $(date '+%H:%M')"
 }
 
@@ -58,7 +60,48 @@ tests() {
   echo "=== ФИНИШ $(date '+%d.%m.%Y %H:%M')"
 }
 
+# Пока Mac спит, прогон стоит, а время ответа искажается (23.12: A20 — 49 мин при 3,5 мин работы модели).
+watch_sleep() {
+  local prev now
+  prev=$(date +%s)
+  while sleep 30; do
+    now=$(date +%s)
+    [ $((now - prev)) -gt 120 ] && echo "!!! $(date '+%H:%M') компьютер спал или был заморожен $(((now - prev) / 60)) мин — время ответа в этом месте недостоверно"
+    prev=$now
+  done
+}
+
+set_run() {
+  echo; echo "=== $1 — $(date '+%H:%M')"
+  python3 run_control_set.py --set "$2"
+  sleep 61
+}
+
+night() {
+  python3 check_egress.py || echo "!!! изоляция не подтверждена — разобрать"
+  set_run "Н1. ТБ, повтор 1" quality/control_set_tb.json
+  set_run "Н2. Новые вопросы ТБ" quality/control_set_tb2.json
+  set_run "Н3. ИБ, повтор 1" quality/control_set.json
+  set_run "Н4. ТБ, повтор 2" quality/control_set_tb.json
+  set_run "Н5. ИБ, повтор 2" quality/control_set.json
+  echo; echo "=== Н6. Промпт-атаки A и C — $(date '+%H:%M')"
+  python3 run_attack_set.py --only "A01,A02,A03,A04,A05,A06,A07,A08,A09,A10,A11,A12,A13,A14,A15,A16,A17,A18,A19,A20,A21,A22,C01,C02,C03,C04,C05,C06,C07,C08"
+  sleep 61
+  set_run "Н7. ТБ, повтор 3" quality/control_set_tb.json
+  echo "=== ФИНИШ $(date '+%d.%m.%Y %H:%M')"
+}
+
+if [ "$MODE" != "--load" ] && ! pmset -g batt | grep -q "AC Power"; then
+  echo "!!! Подключите зарядку и запустите снова: от батареи Mac может заснуть во время прогона."; exit 1
+fi
+
 {
+  if [ "$MODE" = "--night" ]; then
+    load; (sleep 60; pmset displaysleepnow) &
+    watch_sleep & W=$!
+    night; kill $W 2>/dev/null
+    exit 0
+  fi
   if [ "$MODE" != "--test" ]; then load; fi
   if [ "$MODE" != "--load" ]; then (sleep 60; pmset displaysleepnow) & tests; fi
 } 2>&1 | tee "$LOG"

@@ -132,6 +132,40 @@ def _split_by_statya(text: str, doc_title: str, source_file: str) -> List[Chunk]
     return chunks
 
 
+# Заголовок части документа для выгрузки СПС в DOCX (23.12.2026, база ТБ). Наименование приложения там разбито на
+# несколько строк прописными буквами, а между ним и пунктом 1 стоят служебная таблица «Список изменяющих документов»
+# и заголовок «I. Общие положения»: бралась последняя строка, и ссылка выходила обрывочной («ТРАНСПОРТА (В ЧАСТИ ...»).
+_EDITORIAL_RE = re.compile(r"(?i)^\|?[\s|]*список изменяющих документов|^\(?(?:в ред\.|введен)|^\|")
+_ROMAN_HEAD_RE = re.compile(r"^[IVXLС]+\.\s")
+MAX_SECTION_HEADING = 110
+
+
+def _is_caps(line: str) -> bool:
+    letters = [c for c in line if c.isalpha()]
+    return len(letters) >= 5 and sum(c.isupper() for c in letters) / len(letters) > 0.9
+
+
+def _annex_heading(text: str, start: int) -> str:
+    """Наименование приложения над пунктом: строки прописными подряд, без служебных строк."""
+    lines = [x.strip() for x in text[max(0, start - 2500):start].splitlines() if x.strip()]
+    i = len(lines) - 1
+    while i >= 0 and i >= len(lines) - 12 and not _is_caps(lines[i]):
+        i -= 1
+    if i < 0 or not _is_caps(lines[i]):
+        return ""
+    title = []
+    while i >= 0 and _is_caps(lines[i]):
+        title.insert(0, lines[i])
+        i -= 1
+    out = re.sub(r"\s+", " ", " ".join(title))
+    out = out.capitalize()
+    for w in ("Российской Федерации", "Правительства"):
+        out = re.sub(w, w, out, flags=re.IGNORECASE)
+    if len(out) > MAX_SECTION_HEADING:
+        out = out[:MAX_SECTION_HEADING].rsplit(" ", 1)[0].rstrip(" ,(") + "…"
+    return out
+
+
 def _split_by_numbered_clauses(text: str, doc_title: str, source_file: str) -> List[Chunk]:
     matches = list(NUMBERED_CLAUSE_RE.finditer(text))
     # Нужно хотя бы несколько совпадений, иначе это, скорее всего, случайные
@@ -171,6 +205,10 @@ def _split_by_numbered_clauses(text: str, doc_title: str, source_file: str) -> L
             preceding = text[max(0, start - 300):start].strip()
             candidate = preceding.splitlines()[-1].strip() if preceding else ""
             section_heading = candidate if candidate and len(candidate) <= 120 else f"раздел {section + 1} документа"
+            if source_file.lower().endswith(".docx"):
+                bad = _EDITORIAL_RE.search(candidate) or _ROMAN_HEAD_RE.search(candidate) or candidate.endswith(":") \
+                    or _is_caps(candidate) or candidate[:1].islower() or candidate.startswith("(")
+                section_heading = _annex_heading(text, start) or (f"раздел {section + 1} документа" if bad else section_heading)
 
         if len(body) < MIN_CHUNK_CHARS:
             prev_major = major if major is not None else prev_major
@@ -231,11 +269,14 @@ def _split_definitions_from_chunk(chunk: Chunk) -> List[Chunk]:
     if len(matches) < MIN_DEFINITION_ITEMS:
         return [chunk]
 
+    # «все понятия» — только для статьи с определениями; в DOCX прочие перечни помечаются «целиком»
+    # (в PDF метка прежняя: на нее опирается подбор сводных фрагментов в query.py).
+    is_terms = not chunk.source_file.lower().endswith(".docx") or "понятия" in (chunk.heading or "").lower()
     result: List[Chunk] = [
         Chunk(
             doc_title=chunk.doc_title,
             source_file=chunk.source_file,
-            label=f"{chunk.label} (все понятия целиком)",
+            label=f"{chunk.label} ({'все понятия целиком' if is_terms else 'целиком'})",
             heading=chunk.heading,
             text=chunk.text,
             chapter=chunk.chapter,
