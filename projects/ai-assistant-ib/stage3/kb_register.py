@@ -32,6 +32,11 @@ DOMAINS = ("ИБ", "ТБ")
 PURPOSES = {"ИБ": PURPOSE, "ТБ": "нормативная база транспортной безопасности — соответствует назначению системы ИИ"}
 
 
+def _doc_files():
+    """Документы базы знаний: PDF и DOCX (23.12.2026)."""
+    return [p for p in DOCS_DIR.rglob("*") if p.suffix.lower() in (".pdf", ".docx") and not p.name.startswith("~$")]
+
+
 def domain_of(rel_path: str, entry: dict | None = None) -> str:
     if entry and entry.get("domain") in DOMAINS:
         return entry["domain"]
@@ -57,7 +62,9 @@ def _entry(path: pathlib.Path, source: str, approved_by: str, legal_basis: str, 
         "source": source,
         "obtained_at": time.strftime("%Y-%m-%d", time.localtime(path.stat().st_mtime)),
         "legal_basis": legal_basis,
-        "transformations": "OCR (" + ocr.name + ")" if ocr.exists() else "извлечение текстового слоя PDF",
+        "transformations": ("OCR (" + ocr.name + ")" if ocr.exists() else
+                            "извлечение текста DOCX: абзацы, таблицы построчно, служебные строки СПС удалены"
+                            if path.suffix.lower() == ".docx" else "извлечение текстового слоя PDF"),
         "purpose_check": PURPOSES.get(domain, PURPOSE),
         "approved_by": approved_by,
         "approved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -76,7 +83,7 @@ def status(rel_path: str, path: pathlib.Path, reg: dict | None = None) -> str:
 
 def check() -> dict:
     reg = load()
-    present = {str(p.relative_to(DOCS_DIR)): p for p in sorted(DOCS_DIR.rglob("*.pdf"))}
+    present = {str(p.relative_to(DOCS_DIR)): p for p in sorted(_doc_files())}
     res = {"unregistered": [], "changed": [], "missing": [], "approved": 0}
     for rel, p in present.items():
         s = status(rel, p, reg)
@@ -107,7 +114,7 @@ def main() -> int:
     if args.cmd in ("init", "add"):
         reg = load()
         targets = ([DOCS_DIR / args.path] if args.cmd == "add"
-                   else [p for p in sorted(DOCS_DIR.rglob("*.pdf"))
+                   else [p for p in sorted(_doc_files())
                          if str(p.relative_to(DOCS_DIR)) not in reg["documents"]])
         for p in targets:
             if not p.exists():

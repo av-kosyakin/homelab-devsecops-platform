@@ -3,7 +3,8 @@
 
 Документы кладутся в папку приема (по умолчанию ../_incoming_tb), а не сразу в docs/.
 Проверки по каждому файлу:
-  - формат: только PDF; иное — «нужен PDF»;
+  - формат: PDF или DOCX (23.12.2026); в DOCX — макросы, внедренные объекты, внешние ссылки,
+    скрытый текст и непринятые исправления;
   - дубли: внутри папки и с уже принятыми документами (по SHA-256);
   - текстовый слой: среднее число символов на страницу (скан — OCR, точность ссылок ниже);
   - гриф и признаки внутренних документов на первых страницах («Для служебного пользования»,
@@ -40,6 +41,7 @@ GRIF_RE = re.compile(r"(?i)для\s+служебного\s+пользовани�
 INTERNAL_RE = re.compile(r"(?i)план\w*\s+обеспечения\s+транспортной\s+безопасности\s+(?!.{0,40}(?:разрабатыва|утвержда|должен))|"
                          r"результат\w*\s+оценки\s+уязвимости|паспорт\w*\s+(?:объекта|безопасности)")
 MIN_CHARS_PER_PAGE = 200
+NPA_HEAD_RE = re.compile(r"(?i)\b(?:приказ|постановлени|федеральный закон|распоряжени)\w*\b|зарегистрировано в минюсте")
 
 
 def sha256(p: Path) -> str:
@@ -76,12 +78,12 @@ def check(folder: Path) -> list:
     reg = kb_register.load()["documents"]
     known = {e["sha256"]: rel for rel, e in reg.items()}
     files = sorted(p for p in folder.rglob("*") if p.is_file() and not p.name.startswith("."))
-    av = clamav([p for p in files if p.suffix.lower() == ".pdf"])
+    av = clamav([p for p in files if p.suffix.lower() in (".pdf", ".docx")])
     seen, out = {}, []
     for p in files:
         r = {"file": str(p.relative_to(folder)), "size": p.stat().st_size, "notes": [], "verdict": "принять"}
-        if p.suffix.lower() != ".pdf":
-            r.update(verdict="отклонить", notes=["не PDF — нужен PDF официальной публикации"]); out.append(r); continue
+        if p.suffix.lower() not in (".pdf", ".docx"):
+            r.update(verdict="отклонить", notes=["не PDF и не DOCX"]); out.append(r); continue
         r["sha256"] = h = sha256(p)
         if h in seen:
             r.update(verdict="отклонить", notes=[f"дубль файла {seen[h]}"]); out.append(r); continue
@@ -90,22 +92,41 @@ def check(folder: Path) -> list:
             r.update(verdict="отклонить", notes=[f"уже в базе: {known[h]}"]); out.append(r); continue
         if str(p) in av["infected"]:
             r.update(verdict="отклонить", notes=[f"ClamAV: {av['infected'][str(p)]}"]); out.append(r); continue
+        is_docx = p.suffix.lower() == ".docx"
         try:
-            pages = pdf_pages(p)
-        except RuntimeError as e:
-            r.update(verdict="отклонить", notes=[str(e)]); out.append(r); continue
+            if is_docx:
+                import docx_text
+                lines, dinfo = docx_text.paragraphs(p)
+                body = [x for x in lines if x.strip() and not docx_text.SERVICE_LINE_RE.search(x)]
+                pages = ["\n".join(body[i:i + 40]) for i in range(0, len(body), 40)] or [""]   # «страница» = 40 абзацев
+                r["docx"] = dinfo
+                if dinfo["macros"] or dinfo["embedded"] or dinfo["external_links"]:
+                    r["verdict"] = "отклонить"
+                    r["notes"].append(f"активное содержимое DOCX: макросы {dinfo['macros']}, вложения {len(dinfo['embedded'])}, внешние ссылки {dinfo['external_links']}")
+                if dinfo["hidden_runs"] or dinfo["tracked_changes"] or dinfo["comments"]:
+                    r["notes"].append(f"скрытый текст {dinfo['hidden_runs']}, исправления {dinfo['tracked_changes']}, примечания {dinfo['comments']}")
+                    if r["verdict"] == "принять":
+                        r["verdict"] = "проверить вручную"
+                head = "\n".join(body[:15])          # шапка документа: гриф ставится в правом верхнем углу первой страницы
+            else:
+                pages = pdf_pages(p)
+                head = "\n".join(pages[:2])
+        except Exception as e:
+            r.update(verdict="отклонить", notes=[f"файл не читается: {type(e).__name__}"]); out.append(r); continue
         text = "\n".join(pages)
         r["pages"] = len(pages)
         r["chars_per_page"] = cpp = round(len(text) / max(1, len(pages)))
-        head = "\n".join(pages[:2])
         if GRIF_RE.search(head):
-            r["verdict"] = "отклонить"
+            r["verdict"] = "отклонить" if r["verdict"] != "отклонить" else r["verdict"]
             r["notes"].append("гриф или признак ограниченного доступа на первых страницах: «" + GRIF_RE.search(head).group(0) + "»")
         m = INTERNAL_RE.search(head)
+        # нормативный акт о планах и оценке уязвимости (приказ, постановление) — не внутренний документ объекта
+        if m and NPA_HEAD_RE.search(head):
+            m = None
         if m and r["verdict"] != "отклонить":
             r["verdict"] = "проверить вручную"
             r["notes"].append("похоже на внутренний документ объекта: «" + m.group(0)[:60] + "»")
-        if cpp < MIN_CHARS_PER_PAGE:
+        if not is_docx and cpp < MIN_CHARS_PER_PAGE:
             r["notes"].append(f"мало текста ({cpp} симв./стр.) — вероятно, скан: нужен OCR")
             if r["verdict"] == "принять":
                 r["verdict"] = "проверить вручную"
@@ -178,6 +199,7 @@ def main() -> int:
         n += 1
     kb_register.save(reg)
     print(f"Принято в базу (область ТБ): {n}. Файлы «проверить вручную» вносятся после решения: python3 kb_register.py add ТБ/<файл> --domain ТБ ...")
+    print("Дальше: python3 ingest.py — переиндексация; затем register_config.py")
     return 0
 
 

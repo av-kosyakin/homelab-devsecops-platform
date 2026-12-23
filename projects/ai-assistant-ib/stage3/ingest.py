@@ -54,6 +54,9 @@ def _looks_garbled(text: str) -> bool:
 
 
 def extract_text(pdf_path: pathlib.Path) -> str:
+    if pdf_path.suffix.lower() == ".docx":   # 23.12.2026: база ТБ в DOCX (выгрузка СПС)
+        import docx_text
+        return docx_text.extract_text(pdf_path)
     reader = PdfReader(str(pdf_path))
     pages = []
     for page in reader.pages:
@@ -149,7 +152,8 @@ def doc_title_from_filename(filename: str) -> str:
     # в metadata, если имя файла не совпадает с привычным названием
     # документа. Для первой версии этого достаточно: конкретный номер
     # статьи всё равно берётся из текста, а не из имени файла.
-    return pathlib.Path(filename).stem
+    # «1641 постановление от 08.10.2020___ТРЕБОВАНИЯ ОТБ МЕТРО.docx» -> «1641 постановление от 08.10.2020 — ТРЕБОВАНИЯ ОТБ МЕТРО»
+    return re.sub(r"_{2,}", " — ", pathlib.Path(filename).stem)
 
 
 def main() -> int:
@@ -163,7 +167,7 @@ def main() -> int:
                              "инструкций (только после ручной проверки quarantine_report.json)")
     args = parser.parse_args()
 
-    if not DOCS_DIR.exists() or not any(DOCS_DIR.rglob("*.pdf")):
+    if not DOCS_DIR.exists() or not any(DOCS_DIR.rglob("*.pdf")) and not any(DOCS_DIR.rglob("*.docx")):
         print(
             f"Не найдено ни одного PDF в {DOCS_DIR}.\n"
             "Положите туда копии тех же файлов, что загружены в коллекцию "
@@ -175,8 +179,8 @@ def main() -> int:
     register = kb_register.load()
     skipped_unapproved = []
 
-    pdf_files = sorted(DOCS_DIR.rglob("*.pdf"))
-    print(f"Найдено {len(pdf_files)} PDF-файлов в {DOCS_DIR}")
+    pdf_files = sorted(list(DOCS_DIR.rglob("*.pdf")) + [p for p in DOCS_DIR.rglob("*.docx") if not p.name.startswith("~$")])
+    print(f"Найдено {len(pdf_files)} документов (PDF, DOCX) в {DOCS_DIR}")
 
     all_points = []
     point_id = 0

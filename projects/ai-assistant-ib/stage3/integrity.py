@@ -221,7 +221,7 @@ PROTECTED_FILES = [
     "admit_model.py", "modelfiles/qwen3-8b-official_q4_k_m.Modelfile",
     "sensitive_data.py", "check_egress.py", "lexical_search.py",
     "agent_search.py", "clone_collection.py",   # контур разработки (stage3)
-    "intake_check.py", "abbreviations.json",
+    "intake_check.py", "abbreviations.json", "docx_text.py",
 ]
 CONFIG_CHECK_INTERVAL = 300  # секунд между периодическими проверками
 
