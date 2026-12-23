@@ -226,7 +226,8 @@ def main() -> int:
         # применяется для уровня) неотличимы друг от друга, и для вопроса
         # вида "какие меры предписаны для уровня N" это может дать неверный
         # список. См. measure_tables.py.
-        measure_tables = extract_measure_tables(str(pdf_path), doc_title, rel_path)
+        # сетка ячеек есть только у PDF; таблицы DOCX уже разобраны построчно в docx_text
+        measure_tables = [] if pdf_path.suffix.lower() == ".docx" else extract_measure_tables(str(pdf_path), doc_title, rel_path)
         if measure_tables:
             text_for_regular = text
             m = APPENDIX_MARKER_RE.search(text)

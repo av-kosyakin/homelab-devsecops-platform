@@ -338,12 +338,9 @@ def clause_retrieve(client, question: str, q, base_results: list, domains=None) 
         trace["refs"] = {"documents": refs, "clauses": clauses}
         if refs and clauses:
             idx = lexical_search.get_index(client, q.COLLECTION)
-            docs = []
-            for ref in refs:
-                rx = re.compile(r"(?<![\d.])" + re.escape(ref) + r"(?!\d)")
-                dom_of = {p.get("source_file"): p.get("domain", "ИБ") for p in idx.payloads}
-                docs += [sf for sf, _t in _documents(idx) if rx.search(sf) and sf not in docs
-                         and (not domains or dom_of.get(sf) in domains)]
+            dom_of = {p.get("source_file"): p.get("domain", "ИБ") for p in idx.payloads}
+            docs = lexical_search.sources_for_refs(
+                question, [sf for sf, _t in _documents(idx) if not domains or dom_of.get(sf) in domains])
             known = {r.id for r in base_results}
             added = []
             for sf in docs:

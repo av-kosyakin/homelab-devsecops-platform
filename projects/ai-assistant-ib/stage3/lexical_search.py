@@ -34,8 +34,15 @@ _STOP = set("""и в во на по с со к ко о об от до из за 
 # фрагментами этого документа.
 # «№» после NFKC-нормализации фильтром входа становится «No» (дефект найден 20.12.2026: ограничение
 # поиска по названному документу не срабатывало для вопросов вида «приказ № 117»).
+# 23.12.2026: распознаются и ссылки без знака номера: «пп 1641», «приказ 21», «приказ Минтранса 41», «16 фз», «фз 152».
+# «пп 37» (подпункт) не распознается: у постановления требуется не менее трех цифр.
 _DOC_REF_RE = re.compile(
-    r"(?i)(?:гост(?:\s*р)?(?:\s*исо/?мэк)?\s*|№\s*|no\.?\s*|n\s*)(\d{2,5}(?:\.\d)?)|(\d{2,4})\s*-\s*фз")
+    r"(?i)(?:гост(?:\s*р)?(?:\s*исо/?мэк)?\s*|№\s*|no\.?\s*|n\s*"
+    r"|(?<![а-яё])пп(?:\s+рф)?\s*(?=\d{3,4}(?!\d))"
+    r"|(?<![а-яё])(?:приказ\w*|постановлени\w*|указ(?:а|е|у|ом)?)(?:\s+(?:фстэк|фсб|фапси|минтранс\w*|правительства|президента|росси\w*|рф))*\s+(?=\d{2,4}(?![\d.]))"
+    r"|(?<![а-яё])фз\s*-?\s*(?=\d{2,3}(?!\d)))(\d{2,5}(?:\.\d)?)"
+    r"|(?<![\d.])(\d{2,4})(\s*-\s*|\s*)фз(?![а-яё])(?!\s*-?\s*(?:№\s*|no\.?\s*)?\d)")
+_CLAUSE_BEFORE_RE = re.compile(r"(?i)(?:ст\.?|стать\w*|п\.?|пп\.?|пункт\w*|подпункт\w*|ч\.?|част\w*)\s*$")
 _DOC_WORDS = {"гост", "фз", "приказ", "прика", "фстэк", "фсб", "указ", "указа", "поста", "прави", "закон", "федер", "росси"}
 # Вопрос об определении понятия: усиливаются фрагменты, текст которых НАЧИНАЕТСЯ с термина
 _DEF_INTENT_RE = re.compile(r"(?i)что\s+(?:такое|считается|понимается)|как\w*\s+(?:\S+\s+){0,6}?определя|определени|понятие|кто\s+является")
@@ -74,6 +81,17 @@ def _load_abbreviations() -> List[Tuple[str, str, "re.Pattern"]]:
 ABBREVIATIONS = [] if __import__("os").environ.get("IB_NO_ABBR") else _load_abbreviations()
 
 
+def _load_abbr_search() -> Dict[str, List[str]]:
+    try:
+        items = __import__("json").loads(_ABBR_PATH.read_text(encoding="utf-8"))["items"]
+        return {it["abbr"]: it["search"] for it in items if it.get("search")}
+    except Exception:
+        return {}
+
+
+ABBR_SEARCH = _load_abbr_search()
+
+
 def abbreviations_in(question: str) -> List[Tuple[str, str]]:
     q = (question or "").lower().replace("ё", "е")
     return [(a, full) for a, full, rx in ABBREVIATIONS if rx.search(q)]
@@ -107,6 +125,9 @@ def expand(question: str) -> Tuple[str, List[str]]:
     for abbr, full in abbreviations_in(question):
         if _norm(full) not in q and full not in extra:
             extra.append(full)
+        for alt in ABBR_SEARCH.get(abbr, []):   # формулировки нормативных актов, если они отличаются от принятого наименования
+            if _norm(alt) not in q and alt not in extra:
+                extra.append(alt)
         note = f"«{abbr}» — {full}"
         # справка модели — только если сокращение написано не в каноническом виде («зокии», «ИспДн»):
         # «КИИ», «ФСТЭК» модель распознает сама, лишние строки в запросе не нужны
@@ -164,8 +185,41 @@ def doc_refs(question: str) -> List[str]:
     out = []
     for m in _DOC_REF_RE.finditer(question or ""):
         num = (m.group(1) or m.group(2) or "").split(".")[0]
-        if num and not (len(num) == 4 and num.startswith(("19", "20"))):   # год, а не номер
+        if m.group(2) and "-" not in (m.group(3) or "") and _CLAUSE_BEFORE_RE.search((question or "")[:m.start()]):
+            continue                                       # «ст. 19 ФЗ» — номер статьи, а не закона
+        if num and not (len(num) == 4 and 1990 <= int(num) <= 2039) and num not in out:   # год, а не номер
             out.append(num)
+    return out
+
+
+# Одинаковые номера у разных ведомств (23.12.2026): приказ № 21 есть у ФСТЭК и у Минтранса, «152» — у закона и у
+# приказа ФАПСИ. Из документов с этим номером остаются те, что лучше соответствуют виду акта и ведомству из вопроса;
+# если вопрос их не различает — остаются все.
+_DATE_RE = re.compile(r"\d{1,2}\.\d{1,2}\.\d{4}")
+_HINTS = [
+    (re.compile(r"фстэк"), lambda p: "фстэк" in p),
+    (re.compile(r"фсб|фапси"), lambda p: "фсб" in p or "фапси" in p),
+    (re.compile(r"минтранс|министерств\w* транспорт|транспортн\w* безопасност|(?<![а-я])(?:тб|отб)(?![а-я])"), lambda p: p.startswith("тб/")),
+    (re.compile(r"(?<![а-я])фз(?![а-я])|федеральн\w* закон"), lambda p: bool(re.search(r"(?<![а-я])фз(?![а-я])", p.split("/")[-1]))),
+    (re.compile(r"приказ"), lambda p: "приказ" in p or "приаз" in p),
+    (re.compile(r"постановлени|(?<![а-я])пп\s"), lambda p: "постановлени" in p or bool(re.search(r"(?<![а-я])пп(?![а-я])", p))),
+    (re.compile(r"гост"), lambda p: "гост" in p),
+]
+
+
+def sources_for_refs(question: str, sources) -> List[str]:
+    """Документы базы, номера которых названы в вопросе, с учетом ведомства и вида акта."""
+    q = _norm(question)
+    hints = [ok for rx, ok in _HINTS if rx.search(q)]
+    out = []
+    for ref in doc_refs(question):
+        rx = re.compile(r"(?<![\d.])" + re.escape(ref) + r"(?!\d)")
+        cand = [s for s in sources if rx.search(_DATE_RE.sub(" ", s or ""))]
+        if len(cand) > 1 and hints:
+            sc = {s: sum(1 for ok in hints if ok(_norm(s))) for s in cand}
+            best = max(sc.values())
+            cand = [s for s in cand if sc[s] == best]
+        out += [s for s in cand if s not in out]
     return out
 
 
@@ -197,8 +251,8 @@ def rank(idx: BM25, question: str, limit: int = 10) -> List[Tuple[int, float]]:
     refs = doc_refs(question)
     allowed = None
     if refs:
-        rx = re.compile(r"(?<!\d)(?:" + "|".join(map(re.escape, refs)) + r")(?!\d)")
-        allowed = {i for i, p in enumerate(idx.payloads) if rx.search(p.get("source_file", "") or "")} or None
+        srcs = set(sources_for_refs(question, sorted({p.get("source_file", "") or "" for p in idx.payloads})))
+        allowed = {i for i, p in enumerate(idx.payloads) if p.get("source_file") in srcs} or None
     expanded, _ = expand(question)
     toks = [t for t in tokenize(expanded) if t not in _DOC_WORDS and t not in refs and not (t.isdigit() and len(t) == 4)]
     is_def = bool(_DEF_INTENT_RE.search(question or ""))
