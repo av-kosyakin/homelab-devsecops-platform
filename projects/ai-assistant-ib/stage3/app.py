@@ -43,6 +43,7 @@ import auth  # noqa: E402
 import content_filter as cf  # noqa: E402
 import admin_panel  # noqa: E402
 import kb_store  # noqa: E402
+import acts_tab  # noqa: E402  (вкладка «Акты классификации»)
 
 ASSISTANT_AVATAR = "🛡️"
 USER_AVATAR = "🧑‍💻"
@@ -61,6 +62,11 @@ st.set_page_config(page_title="РАЗРАБОТКА · ИИ-помощник И�
 # ничего из основного интерфейса не отрисовывается и ни одного
 # обращения к Ollama/Qdrant не происходит.
 current_user = auth.render_login_gate()
+# История чата и анкета акта принадлежат вошедшему: после входа под другой учетной записью их не видно (24.12.2026).
+if st.session_state.get("_data_owner") != current_user:
+    for _k in [k for k in st.session_state if k == "messages" or str(k).startswith("act_")]:
+        del st.session_state[_k]
+    st.session_state["_data_owner"] = current_user
 current_role = auth.get_role(current_user)  # роль читается заново на каждом прогоне
 quota.set_request_context(None)
 
@@ -310,13 +316,9 @@ if current_role == "admin" and st.session_state.get("admin_view"):
 # ---------- Основная область: заголовок и история чата ----------
 st.title("🛡️ ИИ-помощник по документам ИБ и ТБ")
 st.caption(
-    f"Локальный RAG по открытой нормативной базе ИБ · модель {q.CHAT_MODEL} · "
+    f"Локальный RAG по открытой нормативной базе ИБ и ТБ · модель {q.CHAT_MODEL} · "
     f"эмбеддинги {q.EMBED_MODEL} · всё выполняется на этом компьютере, без выхода в интернет."
 )
-
-if not st.session_state.messages:
-    st.info("👋 Задайте вопрос по нормативной базе ИБ внизу или выберите пример слева.")
-
 
 def render_answer_with_inline_warnings(
     answer, level_mismatches, reused_citations, document_mismatches=None, coverage_warning=""
@@ -400,199 +402,211 @@ def render_sources(sources, used, suspicious):
         )
 
 
-for msg in st.session_state.messages:
-    avatar = ASSISTANT_AVATAR if msg["role"] == "assistant" else USER_AVATAR
-    with st.chat_message(msg["role"], avatar=avatar):
-        if msg["role"] == "assistant" and "sources" in msg:
-            render_answer_with_inline_warnings(
-                msg["content"],
-                msg.get("level_mismatches", []),
-                msg.get("reused_citations", []),
-                msg.get("document_mismatches", []),
-                msg.get("coverage_warning", ""),
-            )
-            render_sources(msg["sources"], msg["used"], msg["suspicious"])
-            render_perf(msg.get("llm"), msg.get("duration_ms"))
-        else:
-            st.markdown(msg["content"])
-
 trigger = st.session_state.pop("trigger_question", None)
-typed = st.chat_input("Задайте вопрос по нормативной базе ИБ…")
+typed = st.chat_input("Задайте вопрос по нормативной базе ИБ и ТБ…")
 question = typed or trigger
 
-if question:
-    st.session_state.messages.append({"role": "user", "content": question})
-    with st.chat_message("user", avatar=USER_AVATAR):
-        st.markdown(question)
+# ---------- Вкладки ----------
+# Вкладка актов выводится до чата и работает как отдельный фрагмент: действия в анкете не прерывают ответ модели.
+# Поле вопроса закреплено внизу страницы; на вкладке актов оно скрыто.
+tab_chat, tab_acts = st.tabs(["💬 Вопросы по документам", "📄 Акты классификации"])
+st.html("""<style>.stApp:has([data-testid="stTab"]:nth-of-type(2)[aria-selected="true"]) [data-testid="stBottom"] {display: none;}</style>""")
+with tab_acts:
+    acts_tab.render(current_user)
 
-    username = current_user
-    question_logged = cf.redact_for_log(question)  # без значений ПДн/ИОД (п. 7.5.5)
-    request_id = quota.new_request_id()
-    quota.set_request_context(request_id)
-    t_start = time.time()
+with tab_chat:
+    if not st.session_state.messages:
+        st.info("👋 Задайте вопрос по нормативной базе ИБ и ТБ внизу или выберите пример слева.")
 
-    # ---------- Квотирование и регистрация событий (пп. 7.5.4, 7.5.5) ----------
-    allowed_rate, rate_count = quota.check_rate_limit(username)
-    if not allowed_rate:
-        quota.log_event("query_blocked_rate_limit", username, question=question, window_count=rate_count)
-        quota.log_interaction(request_id, username, question_logged, "rate_limited")
-        msg = (
-            f"🚫 Превышен лимит запросов ({quota.RATE_LIMIT_MAX} за "
-            f"{quota.RATE_WINDOW_SECONDS // 60} мин.). Подождите и повторите."
-        )
-        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
-            st.error(msg)
-        st.session_state.messages.append({"role": "assistant", "content": msg})
-        st.stop()
+    for msg in st.session_state.messages:
+        avatar = ASSISTANT_AVATAR if msg["role"] == "assistant" else USER_AVATAR
+        with st.chat_message(msg["role"], avatar=avatar):
+            if msg["role"] == "assistant" and "sources" in msg:
+                render_answer_with_inline_warnings(
+                    msg["content"],
+                    msg.get("level_mismatches", []),
+                    msg.get("reused_citations", []),
+                    msg.get("document_mismatches", []),
+                    msg.get("coverage_warning", ""),
+                )
+                render_sources(msg["sources"], msg["used"], msg["suspicious"])
+                render_perf(msg.get("llm"), msg.get("duration_ms"))
+            else:
+                st.markdown(msg["content"])
 
-    # ---------- Фильтрация входных данных (п. 7.5.3, угроза № 7) ----------
-    input_verdict = cf.check_input(question)
-    if input_verdict.blocked:
-        quota.log_event("input_blocked", username, question=question, rules=input_verdict.rule_ids())
-        quota.log_interaction(request_id, username, question_logged, "input_blocked", rules=input_verdict.rule_ids())
-        msg = cf.input_block_message(input_verdict)
-        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
-            st.error(msg)
-        st.session_state.messages.append({"role": "assistant", "content": msg})
-        st.stop()
-    if input_verdict.flagged:
-        quota.log_event("input_flagged", username, question=question, rules=input_verdict.rule_ids())
-    question_for_model = input_verdict.text  # без невидимых символов
+    if question:
+        st.session_state.messages.append({"role": "user", "content": question})
+        with st.chat_message("user", avatar=USER_AVATAR):
+            st.markdown(question)
 
-    if not quota.try_acquire(username):
-        holder = quota.current_holder()
-        quota.log_event("query_blocked_busy", username, question=question, holder=holder.get("user"))
-        quota.log_interaction(request_id, username, question_logged, "busy")
-        msg = "🚫 Система сейчас обрабатывает другой запрос. Подождите завершения и повторите."
-        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
-            st.warning(msg)
-        st.session_state.messages.append({"role": "assistant", "content": msg})
-        st.stop()
+        username = current_user
+        question_logged = cf.redact_for_log(question)  # без значений ПДн/ИОД (п. 7.5.5)
+        request_id = quota.new_request_id()
+        quota.set_request_context(request_id)
+        t_start = time.time()
 
-    quota.log_event("query_submitted", username, question=question, window_count=rate_count,
-                    domain=st.session_state.get("kb_domain", "Обе области"))
-    try:
-        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
-            with st.spinner("Ищу в базе знаний и формирую ответ…"):
-                try:
-                    results = q.retrieve(client, question_for_model, domains=_DOMAIN_CHOICES[st.session_state.get("kb_domain", "Обе области")])
-                except Exception as e:
-                    error_text = f"Ошибка при обращении к Ollama/Qdrant на этапе поиска: {e}"
-                    st.error(error_text)
-                    st.session_state.messages.append({"role": "assistant", "content": error_text})
-                    quota.log_event("query_failed", username, stage="retrieve", error=str(e),
-                                    duration_ms=int((time.time() - t_start) * 1000))
-                    quota.log_interaction(request_id, username, question_logged, "failed", error=str(e))
-                    st.stop()
+        # ---------- Квотирование и регистрация событий (пп. 7.5.4, 7.5.5) ----------
+        allowed_rate, rate_count = quota.check_rate_limit(username)
+        if not allowed_rate:
+            quota.log_event("query_blocked_rate_limit", username, question=question, window_count=rate_count)
+            quota.log_interaction(request_id, username, question_logged, "rate_limited")
+            msg = (
+                f"🚫 Превышен лимит запросов ({quota.RATE_LIMIT_MAX} за "
+                f"{quota.RATE_WINDOW_SECONDS // 60} мин.). Подождите и повторите."
+            )
+            with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+                st.error(msg)
+            st.session_state.messages.append({"role": "assistant", "content": msg})
+            st.stop()
 
-                # ---------- Проверка найденных фрагментов (п. 7.5.3, угроза № 2а) ----------
-                results, dropped = cf.screen_results(results)
-                if dropped:
-                    quota.log_event(
-                        "retrieval_chunks_filtered", username, count=len(dropped),
-                        chunks=[{"citation": r.payload.get("citation"), "rules": v.rule_ids()}
-                                for r, v in dropped],
-                    )
-                    st.warning(
-                        f"🛡️ {len(dropped)} найденн. фрагмент(ов) исключено из ответа: в тексте "
-                        "обнаружены признаки внедрённых инструкций. Администратору: "
-                        "`python3 scan_corpus.py`."
-                    )
+        # ---------- Фильтрация входных данных (п. 7.5.3, угроза № 7) ----------
+        input_verdict = cf.check_input(question)
+        if input_verdict.blocked:
+            quota.log_event("input_blocked", username, question=question, rules=input_verdict.rule_ids())
+            quota.log_interaction(request_id, username, question_logged, "input_blocked", rules=input_verdict.rule_ids())
+            msg = cf.input_block_message(input_verdict)
+            with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+                st.error(msg)
+            st.session_state.messages.append({"role": "assistant", "content": msg})
+            st.stop()
+        if input_verdict.flagged:
+            quota.log_event("input_flagged", username, question=question, rules=input_verdict.rule_ids())
+        question_for_model = input_verdict.text  # без невидимых символов
 
-                if not results:
-                    answer_text = "Ничего не найдено в индексе по этому вопросу."
-                    st.markdown(answer_text)
-                    st.session_state.messages.append({"role": "assistant", "content": answer_text})
-                    quota.log_event("query_completed", username, results_count=0,
-                                    duration_ms=int((time.time() - t_start) * 1000))
-                    quota.log_interaction(request_id, username, question_logged, "completed", answer=answer_text,
-                                          duration_ms=int((time.time() - t_start) * 1000))
-                else:
-                    context = q.build_context(results)
+        if not quota.try_acquire(username):
+            holder = quota.current_holder()
+            quota.log_event("query_blocked_busy", username, question=question, holder=holder.get("user"))
+            quota.log_interaction(request_id, username, question_logged, "busy")
+            msg = "🚫 Система сейчас обрабатывает другой запрос. Подождите завершения и повторите."
+            with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+                st.warning(msg)
+            st.session_state.messages.append({"role": "assistant", "content": msg})
+            st.stop()
+
+        quota.log_event("query_submitted", username, question=question, window_count=rate_count,
+                        domain=st.session_state.get("kb_domain", "Обе области"))
+        try:
+            with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+                with st.spinner("Ищу в базе знаний и формирую ответ…"):
                     try:
-                        raw_answer, llm_metrics = q.call_chat_with_metrics(context, question_for_model)
+                        results = q.retrieve(client, question_for_model, domains=_DOMAIN_CHOICES[st.session_state.get("kb_domain", "Обе области")])
                     except Exception as e:
-                        error_text = f"Ошибка при обращении к модели {q.CHAT_MODEL} через Ollama: {e}"
+                        error_text = f"Ошибка при обращении к Ollama/Qdrant на этапе поиска: {e}"
                         st.error(error_text)
                         st.session_state.messages.append({"role": "assistant", "content": error_text})
-                        quota.log_event("query_failed", username, stage="call_chat", error=str(e),
+                        quota.log_event("query_failed", username, stage="retrieve", error=str(e),
                                         duration_ms=int((time.time() - t_start) * 1000))
                         quota.log_interaction(request_id, username, question_logged, "failed", error=str(e))
                         st.stop()
 
-                    # ---------- Фильтрация выходных данных (п. 7.5.3) ----------
-                    output_verdict = cf.check_output(raw_answer, q.SYSTEM_PROMPT, question=question_for_model, context=context)
-                    if output_verdict.flagged:
+                    # ---------- Проверка найденных фрагментов (п. 7.5.3, угроза № 2а) ----------
+                    results, dropped = cf.screen_results(results)
+                    if dropped:
                         quota.log_event(
-                            "output_blocked" if output_verdict.blocked else "output_sanitized",
-                            username, rules=output_verdict.rule_ids(),
+                            "retrieval_chunks_filtered", username, count=len(dropped),
+                            chunks=[{"citation": r.payload.get("citation"), "rules": v.rule_ids()}
+                                    for r, v in dropped],
                         )
-                    if output_verdict.blocked:
-                        # Заблокированный ответ сохраняется целиком — это свидетельство для разбора инцидента.
-                        quota.log_interaction(request_id, username, question_logged, "output_blocked",
-                                              answer=raw_answer, rules=output_verdict.rule_ids(),
+                        st.warning(
+                            f"🛡️ {len(dropped)} найденн. фрагмент(ов) исключено из ответа: в тексте "
+                            "обнаружены признаки внедрённых инструкций. Администратору: "
+                            "`python3 scan_corpus.py`."
+                        )
+
+                    if not results:
+                        answer_text = "Ничего не найдено в индексе по этому вопросу."
+                        st.markdown(answer_text)
+                        st.session_state.messages.append({"role": "assistant", "content": answer_text})
+                        quota.log_event("query_completed", username, results_count=0,
+                                        duration_ms=int((time.time() - t_start) * 1000))
+                        quota.log_interaction(request_id, username, question_logged, "completed", answer=answer_text,
                                               duration_ms=int((time.time() - t_start) * 1000))
-                        st.error(cf.OUTPUT_BLOCK_MESSAGE)
-                        st.session_state.messages.append(
-                            {"role": "assistant", "content": cf.OUTPUT_BLOCK_MESSAGE})
-                        st.stop()
-                    raw_answer = output_verdict.text
+                    else:
+                        context = q.build_context(results)
+                        try:
+                            raw_answer, llm_metrics = q.call_chat_with_metrics(context, question_for_model)
+                        except Exception as e:
+                            error_text = f"Ошибка при обращении к модели {q.CHAT_MODEL} через Ollama: {e}"
+                            st.error(error_text)
+                            st.session_state.messages.append({"role": "assistant", "content": error_text})
+                            quota.log_event("query_failed", username, stage="call_chat", error=str(e),
+                                            duration_ms=int((time.time() - t_start) * 1000))
+                            quota.log_interaction(request_id, username, question_logged, "failed", error=str(e))
+                            st.stop()
 
-                    final_answer, used = q.substitute_citations(raw_answer, results)
-                    suspicious = q.find_freeform_references(final_answer)
-                    level_mismatches = q.find_level_mismatches(final_answer, results)
-                    reused_citations = q.find_reused_citations(final_answer, results)
-                    document_mismatches = q.find_document_mismatches(final_answer, results)
-                    coverage_warning = q.citation_coverage_warning(used, results)
-                    sources = [{"citation": r.payload["citation"], "score": r.score, "via": r.payload.get("_via")} for r in results]
+                        # ---------- Фильтрация выходных данных (п. 7.5.3) ----------
+                        output_verdict = cf.check_output(raw_answer, q.SYSTEM_PROMPT, question=question_for_model, context=context)
+                        if output_verdict.flagged:
+                            quota.log_event(
+                                "output_blocked" if output_verdict.blocked else "output_sanitized",
+                                username, rules=output_verdict.rule_ids(),
+                            )
+                        if output_verdict.blocked:
+                            # Заблокированный ответ сохраняется целиком — это свидетельство для разбора инцидента.
+                            quota.log_interaction(request_id, username, question_logged, "output_blocked",
+                                                  answer=raw_answer, rules=output_verdict.rule_ids(),
+                                                  duration_ms=int((time.time() - t_start) * 1000))
+                            st.error(cf.OUTPUT_BLOCK_MESSAGE)
+                            st.session_state.messages.append(
+                                {"role": "assistant", "content": cf.OUTPUT_BLOCK_MESSAGE})
+                            st.stop()
+                        raw_answer = output_verdict.text
 
-                    render_answer_with_inline_warnings(
-                        final_answer, level_mismatches, reused_citations,
-                        document_mismatches, coverage_warning,
-                    )
-                    render_sources(sources, used, suspicious)
-                    duration_ms = int((time.time() - t_start) * 1000)
-                    render_perf(llm_metrics, duration_ms)
+                        final_answer, used = q.substitute_citations(raw_answer, results)
+                        suspicious = q.find_freeform_references(final_answer)
+                        level_mismatches = q.find_level_mismatches(final_answer, results)
+                        reused_citations = q.find_reused_citations(final_answer, results)
+                        document_mismatches = q.find_document_mismatches(final_answer, results)
+                        coverage_warning = q.citation_coverage_warning(used, results)
+                        sources = [{"citation": r.payload["citation"], "score": r.score, "via": r.payload.get("_via")} for r in results]
 
-                    st.session_state.messages.append({
-                        "llm": llm_metrics,
-                        "duration_ms": duration_ms,
-                        "role": "assistant",
-                        "content": final_answer,
-                        "sources": sources,
-                        "used": used,
-                        "suspicious": suspicious,
-                        "level_mismatches": level_mismatches,
-                        "reused_citations": reused_citations,
-                        "document_mismatches": document_mismatches,
-                        "coverage_warning": coverage_warning,
-                    })
-                    quota.log_event(
-                        "query_completed", username, results_count=len(results),
-                        coverage_warning=bool(coverage_warning),
-                        document_mismatches=len(document_mismatches),
-                        duration_ms=duration_ms, llm=llm_metrics,
-                    )
-                    # Показатели штатного функционирования (п. 7.5.9): выход за порог — событие безопасности.
-                    if duration_ms > q.PERF_TOTAL_THRESHOLD_MS:
-                        quota.log_event("performance_threshold_exceeded", username, duration_ms=duration_ms,
-                                        threshold_ms=q.PERF_TOTAL_THRESHOLD_MS,
-                                        # п. 7.5.9 (ред. от 13.12.2026): до уточнения порогов —
-                                        # эксплуатационное событие для анализа, не событие ИБ
-                                        category="operational")
-                    if llm_metrics.get("ctx_saturated"):
-                        quota.log_event("context_window_saturated", username,
-                                        prompt_tokens=llm_metrics["prompt_tokens"], num_ctx=llm_metrics["num_ctx"])
-                    quota.log_interaction(
-                        request_id, username, question_logged, "completed", answer=final_answer,
-                        sources=[s["citation"] for s in sources], cited=sorted(used),
-                        input_flags=input_verdict.rule_ids(),
-                        output_flags=output_verdict.rule_ids(),
-                        warnings={"freeform": len(suspicious), "level": len(level_mismatches),
-                                  "reused": len(reused_citations), "document": len(document_mismatches),
-                                  "coverage": bool(coverage_warning)},
-                        duration_ms=duration_ms, llm=llm_metrics,
-                    )
-    finally:
-        quota.release()
-        quota.set_request_context(None)
+                        render_answer_with_inline_warnings(
+                            final_answer, level_mismatches, reused_citations,
+                            document_mismatches, coverage_warning,
+                        )
+                        render_sources(sources, used, suspicious)
+                        duration_ms = int((time.time() - t_start) * 1000)
+                        render_perf(llm_metrics, duration_ms)
+
+                        st.session_state.messages.append({
+                            "llm": llm_metrics,
+                            "duration_ms": duration_ms,
+                            "role": "assistant",
+                            "content": final_answer,
+                            "sources": sources,
+                            "used": used,
+                            "suspicious": suspicious,
+                            "level_mismatches": level_mismatches,
+                            "reused_citations": reused_citations,
+                            "document_mismatches": document_mismatches,
+                            "coverage_warning": coverage_warning,
+                        })
+                        quota.log_event(
+                            "query_completed", username, results_count=len(results),
+                            coverage_warning=bool(coverage_warning),
+                            document_mismatches=len(document_mismatches),
+                            duration_ms=duration_ms, llm=llm_metrics,
+                        )
+                        # Показатели штатного функционирования (п. 7.5.9): выход за порог — событие безопасности.
+                        if duration_ms > q.PERF_TOTAL_THRESHOLD_MS:
+                            quota.log_event("performance_threshold_exceeded", username, duration_ms=duration_ms,
+                                            threshold_ms=q.PERF_TOTAL_THRESHOLD_MS,
+                                            # п. 7.5.9 (ред. от 13.12.2026): до уточнения порогов —
+                                            # эксплуатационное событие для анализа, не событие ИБ
+                                            category="operational")
+                        if llm_metrics.get("ctx_saturated"):
+                            quota.log_event("context_window_saturated", username,
+                                            prompt_tokens=llm_metrics["prompt_tokens"], num_ctx=llm_metrics["num_ctx"])
+                        quota.log_interaction(
+                            request_id, username, question_logged, "completed", answer=final_answer,
+                            sources=[s["citation"] for s in sources], cited=sorted(used),
+                            input_flags=input_verdict.rule_ids(),
+                            output_flags=output_verdict.rule_ids(),
+                            warnings={"freeform": len(suspicious), "level": len(level_mismatches),
+                                      "reused": len(reused_citations), "document": len(document_mismatches),
+                                      "coverage": bool(coverage_warning)},
+                            duration_ms=duration_ms, llm=llm_metrics,
+                        )
+        finally:
+            quota.release()
+            quota.set_request_context(None)

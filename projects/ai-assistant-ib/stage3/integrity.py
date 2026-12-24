@@ -222,6 +222,7 @@ PROTECTED_FILES = [
     "sensitive_data.py", "check_egress.py", "lexical_search.py",
     "agent_search.py", "clone_collection.py",   # контур разработки (stage3)
     "intake_check.py", "abbreviations.json", "docx_text.py",
+    "acts_tab.py", "acts_rules.py", "acts_build.py", "docx_fill.py",   # акты классификации (24.12.2026)
 ]
 CONFIG_CHECK_INTERVAL = 300  # секунд между периодическими проверками
 
