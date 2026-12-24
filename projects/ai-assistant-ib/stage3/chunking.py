@@ -85,6 +85,9 @@ MEASURE_CODE_RE = re.compile(
 # только на 20-22 место в выдаче на вопрос "что такое объект КИИ",
 # тогда как короткие пункты приказа №239 — в топ-2.
 DEFINITION_ITEM_RE = re.compile(r"(?m)^\s*(\d{1,2})\)\s+(?=[а-яёА-ЯЁ])")
+# В актах с изменениями есть пункты «1.1)», «7.2)» (16-ФЗ, ст. 1): без этого определение зоны ТБ попадало в «подпункт 1»
+# и ссылка была неточной (24.12.2026). Только для DOCX (база ТБ): разбивка документов ИБ проверена и не меняется.
+DEFINITION_ITEM_SUB_RE = re.compile(r"(?m)^\s*(\d{1,2}(?:\.\d{1,2})?)\)\s+(?=[а-яёА-ЯЁ])")
 MIN_DEFINITION_ITEMS = 3
 
 MIN_CHUNK_CHARS = 40          # слишком короткие "огрызки" между заголовками пропускаем
@@ -265,7 +268,8 @@ def _split_definitions_from_chunk(chunk: Chunk) -> List[Chunk]:
     ДОПОЛНИТЕЛЬНО сохраняя один сводный чанк со всей статьёй целиком (как
     и для таблицы мер в _split_appendix_from_chunk) — на случай вопросов
     про статью в целом, а не про конкретный термин."""
-    matches = list(DEFINITION_ITEM_RE.finditer(chunk.text))
+    item_re = DEFINITION_ITEM_SUB_RE if chunk.source_file.lower().endswith(".docx") else DEFINITION_ITEM_RE
+    matches = list(item_re.finditer(chunk.text))
     if len(matches) < MIN_DEFINITION_ITEMS:
         return [chunk]
 

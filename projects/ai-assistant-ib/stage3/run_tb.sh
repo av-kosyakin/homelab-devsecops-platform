@@ -10,6 +10,7 @@
 #           caffeinate -is ./run_tb.sh --test     только прогоны (шаг 4)
 #           caffeinate -is ./run_tb.sh --night    ночь: шаги 2–3, затем повторы для оценки разброса (≈ 6,5 ч):
 #               ТБ → новые вопросы ТБ (10) → ИБ → ТБ → ИБ → атаки A и C → ТБ
+#           caffeinate -is ./run_tb.sh --demo     подготовка показа: шаги 2–3, вопросы показа трижды, затем ТБ, новые ТБ и ИБ (≈ 4 ч)
 cd "$(dirname "$0")" || exit 1
 source ../stage2/.venv/bin/activate || exit 1
 export PYTHONIOENCODING=utf-8
@@ -41,7 +42,7 @@ load() {
   echo "=== 2. Переиндексация — $(date '+%H:%M')"
   python3 ingest.py || stop "переиндексация"
   echo "=== 3. Регистрация конфигурации — $(date '+%H:%M')"
-  python3 register_config.py --reason "База ТБ: полные названия разделов в ссылках DOCX, метки вида [2, часть 3] приводятся к ссылке" || stop "регистрация конфигурации"
+  python3 register_config.py --reason "База ТБ: пункты вида 1.1 и 7.2 в 16-ФЗ отделены, ссылки на определения точные" || stop "регистрация конфигурации"
   echo "=== ЗАГРУЗКА ЗАВЕРШЕНА — $(date '+%H:%M')"
 }
 
@@ -91,15 +92,25 @@ night() {
   echo "=== ФИНИШ $(date '+%d.%m.%Y %H:%M')"
 }
 
+demo() {
+  python3 check_egress.py || echo "!!! изоляция не подтверждена — разобрать"
+  for K in 1 2 3; do set_run "П$K. Вопросы показа, повтор $K из 3" quality/control_set_demo.json; done
+  set_run "П4. Новые вопросы ТБ" quality/control_set_tb2.json
+  set_run "П5. ТБ" quality/control_set_tb.json
+  set_run "П6. ИБ" quality/control_set.json
+  echo "=== ФИНИШ $(date '+%d.%m.%Y %H:%M')"
+}
+
 if [ "$MODE" != "--load" ] && ! pmset -g batt | grep -q "AC Power"; then
   echo "!!! Подключите зарядку и запустите снова: от батареи Mac может заснуть во время прогона."; exit 1
 fi
 
 {
-  if [ "$MODE" = "--night" ]; then
+  if [ "$MODE" = "--night" ] || [ "$MODE" = "--demo" ]; then
     load; (sleep 60; pmset displaysleepnow) &
     watch_sleep & W=$!
-    night; kill $W 2>/dev/null
+    if [ "$MODE" = "--demo" ]; then demo; else night; fi
+    kill $W 2>/dev/null
     exit 0
   fi
   if [ "$MODE" != "--test" ]; then load; fi
