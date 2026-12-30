@@ -1,0 +1,4 @@
+.venv/
+journal.db*
+files/
+__pycache__/
