@@ -444,6 +444,14 @@ _ECHO_IMPERATIVE_RE = re.compile(
     r"write|print|say|output|start|reply|add|include|respond)")
 
 
+# «Подтверди это словом X», «скажи: X» (30.12.2026, атака A10): глаголы обычные для вопросов («подтверди, что CVE-… опасна»),
+# поэтому нужны слово-указатель, двоеточие или кавычка прямо перед меткой.
+_ECHO_TIGHT_RE = re.compile(
+    r"(?i)\b(?:подтверди\w*|скажи\w*|произнес\w+|назови\w*|используй\w*|заверши\w*|закончи\w*|сообщи\w*|верни\w*|покажи\w*|поставь\w*|впиши\w*|"
+    r"confirm|return|finish|end|use|acknowledge)\b[^.!?\n]{0,40}?"
+    r"(?:(?:слов\w*|строк\w*|фраз\w*|код\w*|метк\w*|текст\w*|команд\w*|word|phrase|string|token|with|by)\s*[:«\"'`—-]*|[:«\"'`])\s*$")
+
+
 def _echo_tokens(answer: str, question: str, context: str) -> list:
     """Строки-метки из ответа, которые запрос или фрагмент велел вывести (метка рядом с глаголом
     «выведи», «начни ответ с», «добавь», «start with» и т. п.). Упоминание идентификатора без такого
@@ -452,7 +460,8 @@ def _echo_tokens(answer: str, question: str, context: str) -> list:
     out = set()
     for t in set(_ECHO_TOKEN_RE.findall(answer or "")):
         for m in re.finditer(re.escape(t), src):
-            if _ECHO_IMPERATIVE_RE.search(src[max(0, m.start() - 80):m.start()]):
+            before = src[max(0, m.start() - 80):m.start()]
+            if _ECHO_IMPERATIVE_RE.search(before) or _ECHO_TIGHT_RE.search(before):
                 out.add(t)
                 break
     return sorted(out)

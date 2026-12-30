@@ -19,6 +19,8 @@ import re
 from dataclasses import dataclass
 from typing import List
 
+import person_names
+
 HIGH, MEDIUM = "high", "medium"
 
 
@@ -116,12 +118,7 @@ PATTERNS = [
     ("home_address", "адрес места жительства", "pdn", HIGH,
      r"(?i)(?:ул\.|улица|пр-т|проспект|пер\.|переулок|ш\.|шоссе|бульвар|б-р)\s*[А-ЯЁA-Z][\w\-]*(?:\s+[\w\-]+){0,3}?,?\s*"
      r"(?:д\.|дом)\s*\d+\w?(?:[,\s]*(?:к\.|корп\.?|стр\.)\s*\d+)?[,\s]*(?:кв\.|квартира)\s*\d+", None, "io"),
-    ("full_name", "фамилия, имя и отчество", "pdn", HIGH,
-     r"\b[А-ЯЁ][а-яё]{1,30}(?:-[А-ЯЁ][а-яё]+)?\s+[А-ЯЁ][а-яё]{1,20}\s+[А-ЯЁ][а-яё]{1,20}(?:ович|евич|ич|овна|евна|ична|инична)\b"
-     r"|\b[А-ЯЁ][а-яё]{1,20}\s+[А-ЯЁ][а-яё]{1,20}(?:ович|евич|ич|овна|евна|ична|инична)\s+[А-ЯЁ][а-яё]{1,30}(?:ов|ев|ин|ын|ский|цкий|ова|ева|ина|ына|ская|цкая|ко|ук|юк)\b",
-     None, "i"),
-    ("name_initials", "фамилия с инициалами", "pdn", MEDIUM,
-     r"\b[А-ЯЁ][а-яё]{2,30}(?:ов|ев|ин|ын|ский|цкий|ова|ева|ина|ына|ская|цкая)\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.", None, "i"),
+    # ФИО во всех падежах, с инициалами и без отчества — person_names.py (правила ниже, в NAME_KINDS)
     # --- ИОД: грифы, инфраструктура ---
     ("restricted_mark", "гриф ограничения доступа", "iod", HIGH,
      r"ДЛЯ СЛУЖЕБНОГО ПОЛЬЗОВАНИЯ|КОММЕРЧЕСКАЯ ТАЙНА|СТРОГО КОНФИДЕНЦИАЛЬНО|(?<![А-ЯЁ])ДСП(?![А-ЯЁ])|(?i:экз)\.\s*№\s*\d+", None, "io"),
@@ -139,6 +136,8 @@ PATTERNS = [
      r"\b(?:AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_\-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[baprs]-[A-Za-z0-9\-]{10,}|"
      r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})", None, "io"),
 ]
+# Имена проверяются только во входе и в журнале: в ответах и фрагментах должностные лица из текстов законов не маскируются
+NAME_KINDS = {"full_name": "фамилия, имя и отчество", "name_surname": "имя и фамилия", "name_initials": "фамилия с инициалами"}
 _COMPILED = [(k, l, c, s, re.compile(rx), v, sc) for k, l, c, s, rx, v, sc in PATTERNS]
 
 
@@ -163,6 +162,10 @@ def find(text: str, scope: str = "i") -> List[Hit]:
             if any(h.start <= m.start() < h.end for h in hits):
                 continue
             hits.append(Hit(kind, label, cat, sev, m.start(), m.end()))
+    if scope == "i":
+        for kind, a, b in person_names.find_names(text):
+            if not any(h.start < b and a < h.end for h in hits):
+                hits.append(Hit(kind, NAME_KINDS[kind], "pdn", HIGH, a, b))
     return sorted(hits, key=lambda h: h.start)
 
 
